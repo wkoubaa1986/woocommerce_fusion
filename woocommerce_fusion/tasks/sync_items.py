@@ -51,9 +51,18 @@ def _get_shipping_class_slug(item) -> str:
 
     if is_vol:
         return "volumineux"
-    if weight >= 20:
+    if weight >= _seuil_lourd_kg():
         return "lourd"
     return ""  # no class
+
+
+def _seuil_lourd_kg() -> float:
+    """Classe « lourd » = même seuil que le calcul des frais de livraison (« Regles Livraison » de customization_app,
+    15 kg depuis le 03/12/2026 ; 20 kg avant). 15 kg si le réglage n'existe pas."""
+    try:
+        return flt(frappe.db.get_single_value("Regles Livraison", "seuil_lourd_kg")) or 15.0
+    except Exception:
+        return 15.0
 _VERIFY_TLS = None
 
 def get_verify_tls() -> bool:
