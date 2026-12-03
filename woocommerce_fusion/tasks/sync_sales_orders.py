@@ -1,4 +1,5 @@
 import json
+
 from datetime import datetime
 from typing import Dict, Optional, Tuple, Union
 
@@ -13,6 +14,11 @@ from jsonpath_ng.ext import parse
 from woocommerce_fusion.exceptions import SyncDisabledError, WooCommerceOrderNotFoundError
 from woocommerce_fusion.tasks.sync import SynchroniseWooCommerce
 from woocommerce_fusion.tasks.sync_items import run_item_sync
+
+try:  # calcul d'installation des commandes (customization_app) ; absent : l'ancien comportement reste
+	from customization_app.installation_commande import installation_depuis_site as _installation_depuis_site
+except ImportError:  # pragma: no cover
+	_installation_depuis_site = None
 from woocommerce_fusion.woocommerce.doctype.woocommerce_order.woocommerce_order import (
 	WC_ORDER_STATUS_MAPPING,
 	WC_ORDER_STATUS_MAPPING_REVERSE,
@@ -865,12 +871,20 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		# 		"Shipping Total",
 		# 		wc_server.f_n_f_account,
 		# 	)
+		installation_site = False
 		if wc_order.shipping_total:
 			installation= False
 			shipping_lines = json.loads(wc_order.shipping_lines)	
 			if shipping_lines and len(shipping_lines)>0 and shipping_lines[0]['method_title']=='Livraison avec Installation':
 				installation= True
-			if installation:
+			# « Installation à domicile (livraison comprise) » du panier (03/12/2026) : les lignes de main d'œuvre
+			# viennent du calcul d'installation de customization_app, au montant payé sur le site.
+			methode = (shipping_lines[0].get("method_id") or "") if shipping_lines else ""
+			if methode == "aqua_installation" and float(wc_order.shipping_total or 0) > 0 and _installation_depuis_site:
+				_installation_depuis_site(new_sales_order, float(wc_order.shipping_total),
+										  shipping_lines[0].get("method_title"))
+				installation_site = True
+			elif installation:
 				new_sales_order_line = {
 					"item_code": "M-I-OD",
 					"item_name": "Installation Osmoseur domestique",
@@ -888,11 +902,17 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 					"rate": wc_order.shipping_total,
 					"discount_percentage": 100 if float(wc_order.shipping_total) == 0 else 0,
 				}
-			new_sales_order.append(
-				"items",
-				new_sales_order_line,
-			)
-		new_sales_order.payment_terms_template = "Livraison Aramex"
+			if not installation_site:
+				new_sales_order.append(
+					"items",
+					new_sales_order_line,
+				)
+		# Installation : le technicien encaisse sur place (comme le portail de rendez-vous).
+		new_sales_order.payment_terms_template = (
+			"A la livraison"
+			if installation_site and frappe.db.exists("Payment Terms Template", "A la livraison")
+			else "Livraison Aramex"
+		)
 		new_sales_order.custom_type_de_transaction = "Autre"
 		# Handle scenario where Woo Order has no items, then manually set the total
 		if len(new_sales_order.items) == 0:
