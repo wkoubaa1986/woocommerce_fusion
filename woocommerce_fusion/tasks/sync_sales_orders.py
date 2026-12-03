@@ -881,8 +881,15 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 			# viennent du calcul d'installation de customization_app, au montant payé sur le site.
 			methode = (shipping_lines[0].get("method_id") or "") if shipping_lines else ""
 			if methode == "aqua_installation" and float(wc_order.shipping_total or 0) > 0 and _installation_depuis_site:
+				# Hors zone : km aller-retour facturés par le site (méta de la ligne d'expédition).
+				km = next((m.get("value") for m in (shipping_lines[0].get("meta_data") or [])
+						   if m.get("key") == "_aqua_install_km"), None)
+				try:
+					km = float(km) if km not in (None, "") else None
+				except (TypeError, ValueError):
+					km = None
 				_installation_depuis_site(new_sales_order, float(wc_order.shipping_total),
-										  shipping_lines[0].get("method_title"))
+										  shipping_lines[0].get("method_title"), km)
 				installation_site = True
 			elif installation:
 				new_sales_order_line = {
