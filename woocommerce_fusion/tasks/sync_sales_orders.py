@@ -101,8 +101,8 @@ def run_sales_order_sync(
 	)
 
 # Statuts Woo terminaux : jamais de création de commande ERPNext pour eux —
-# annulées, corbeille, échouées, remboursées (partagé avec la réconciliation).
-SKIP_CREATE_STATUSES = {"cancelled", "trash", "failed", "refunded"}
+# annulées, corbeille, échouées, remboursées, non reçues (partagé avec la réconciliation).
+SKIP_CREATE_STATUSES = {"cancelled", "trash", "failed", "refunded", "non-recu"}
 
 
 def reconcile_missing_woocommerce_orders(jours: int = 7):
@@ -195,7 +195,7 @@ def relancer_statuts_recents(jours: int = 2):
 	for nom in frappe.get_all("Sales Order", pluck="name", filters={
 		"woocommerce_server": ["in", serveurs], "woocommerce_id": ["is", "set"], "docstatus": ["in", [1, 2]],
 		# Statuts FINAUX seulement : jamais renvoyer « processing » par-dessus un statut posé sur le site.
-		"woocommerce_status": ["in", ["Shipped", "Delivered", "Cancelled"]],
+		"woocommerce_status": ["in", ["Shipped", "Delivered", "Cancelled", "Not Received"]],
 		"modified": [">=", add_to_date(now(), days=-jours)],
 	}):
 		frappe.enqueue(run_sales_order_sync, queue="long", sales_order_name=nom,

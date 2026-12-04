@@ -1,5 +1,5 @@
 """Statuts renvoyés au site (04/12/2026) : comparaison des dates en GMT, annulation d'une commande du site sans
-commande ERPNext, filet de nuit, commande supprimée avant son job.
+commande ERPNext, filet de nuit, commande supprimée avant son job, commande retournée puis fermée.
 
 Tests purs (frappe simulé) : `python -m unittest woocommerce_fusion.tasks.test_statuts_site` dans le contexte du site.
 """
@@ -89,6 +89,42 @@ class TestHookApresCommit(unittest.TestCase):
 		with patch(M + "frappe.enqueue") as enqueue:
 			S.run_sales_order_sync_from_hook(doc, "on_submit")
 		self.assertTrue(enqueue.call_args.kwargs["enqueue_after_commit"])
+
+
+class TestStatutVoulu(unittest.TestCase):
+	SERVEUR = frappe._dict(sales_order_status_map=[
+		frappe._dict(erpnext_sales_order_status="Draft", woocommerce_sales_order_status="Processing"),
+		frappe._dict(erpnext_sales_order_status="To Bill", woocommerce_sales_order_status="Shipped"),
+		frappe._dict(erpnext_sales_order_status="Cancelled", woocommerce_sales_order_status="Cancelled"),
+	])
+
+	def statut(self, status, per_delivered=0, retour=False):
+		from woocommerce_fusion.overrides.selling.sales_order import woocommerce_status_voulu
+
+		with patch("woocommerce_fusion.overrides.selling.sales_order.retournee", return_value=retour):
+			return woocommerce_status_voulu(
+				frappe._dict(name="WEB1-008103", status=status, per_delivered=per_delivered), self.SERVEUR
+			)
+
+	def test_livree_puis_retournee_puis_fermee_non_recue_sur_le_site(self):
+		self.assertEqual(self.statut("Closed", 0, retour=True), "Not Received")  # WEB1-008103 : BL puis retour complet
+
+	def test_fermee_sans_livraison_annulee_sur_le_site(self):
+		self.assertEqual(self.statut("Closed", 0), "Cancelled")
+
+	def test_non_recue_vers_le_site(self):
+		from woocommerce_fusion.woocommerce.doctype.woocommerce_order.woocommerce_order import WC_ORDER_STATUS_MAPPING
+
+		self.assertEqual(WC_ORDER_STATUS_MAPPING["Not Received"], "non-recu")
+		self.assertIn("non-recu", S.SKIP_CREATE_STATUSES)  # jamais recréée depuis le site
+
+	def test_fermee_partiellement_livree_inchangee(self):
+		self.assertIsNone(self.statut("Closed", 60))
+
+	def test_table_du_serveur(self):
+		self.assertEqual(self.statut("To Bill", 100), "Shipped")
+		self.assertEqual(self.statut("Cancelled"), "Cancelled")
+		self.assertIsNone(self.statut("To Deliver and Bill"))
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import frappe
 from erpnext.selling.doctype.sales_order.sales_order import SalesOrder
 from frappe import _
 from frappe.model.naming import get_default_naming_series, make_autoname
+from frappe.utils import flt
 
 from woocommerce_fusion.tasks.sync_sales_orders import run_sales_order_sync
 from woocommerce_fusion.woocommerce.woocommerce_api import (
@@ -66,25 +67,38 @@ class CustomSalesOrder(SalesOrder):
 		if self.woocommerce_id and self.woocommerce_server:
 			wc_server = frappe.get_cached_doc("WooCommerce Server", self.woocommerce_server)
 			if wc_server.enable_so_status_sync:
-				mapping = next(
-					(
-						row
-						for row in wc_server.sales_order_status_map
-						if row.erpnext_sales_order_status == self.status
-					),
-					None,
-				)
-				if mapping:
-					if self.woocommerce_status != mapping.woocommerce_sales_order_status:
-						frappe.db.set_value(
-							"Sales Order", self.name, "woocommerce_status", mapping.woocommerce_sales_order_status
-						)
+				statut = woocommerce_status_voulu(self, wc_server)
+				if statut:
+					if self.woocommerce_status != statut:
+						frappe.db.set_value("Sales Order", self.name, "woocommerce_status", statut)
 						# APRÈS le commit (04/12/2026) : lancé avant, le job lisait la commande d'avant (statut
 						# Processing, comme le site) et ne renvoyait rien ; 65 commandes livrées dans ERPNext
 						# restaient « processing » sur le site.
 						frappe.enqueue(run_sales_order_sync, queue="long", sales_order_name=self.name,
 						               enqueue_after_commit=True, job_id=f"wc_so_statut::{self.name}",
 						               deduplicate=True)
+
+
+def woocommerce_status_voulu(doc, wc_server):
+	"""Statut WooCommerce voulu pour la commande : celui de la table du serveur pour son statut ERPNext.
+
+	Exception (04/12/2026) : une commande FERMÉE sans rien de livré. « Closed » n'est pas dans la table : le site la
+	gardait « terminée », comptée comme vendue (8103, 8450, 8457, 8486 : livrées, refusées, retournées en entier,
+	jamais payées). Retournée → « Not Received » (statut « non reçu » du site, sa décision) ; fermée sans avoir été
+	livrée → « Cancelled ». Fermée en partie livrée : inchangée."""
+	if doc.status == "Closed" and not flt(doc.per_delivered):
+		return "Not Received" if retournee(doc.name) else "Cancelled"
+	row = next((r for r in wc_server.sales_order_status_map if r.erpnext_sales_order_status == doc.status), None)
+	return row.woocommerce_sales_order_status if row else None
+
+
+def retournee(sales_order: str) -> bool:
+	"""Un bon de livraison de RETOUR validé existe pour la commande (le returned_qty de ses lignes reste à 0)."""
+	return bool(frappe.db.sql(
+		"""select 1 from `tabDelivery Note Item` i join `tabDelivery Note` dn on dn.name = i.parent
+		where i.against_sales_order = %s and dn.docstatus = 1 and dn.is_return = 1 limit 1""",
+		sales_order,
+	))
 
 
 @frappe.whitelist()

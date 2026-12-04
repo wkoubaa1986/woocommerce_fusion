@@ -34,6 +34,8 @@ WC_ORDER_STATUS_MAPPING = {
 	"Quote Sent": "gplsquote-req",
 	"Trash": "trash",
 	"Partially Shipped": "partial-shipped",
+	# Statut du site (04/12/2026) : colis refusé / retourné en entier, jamais payé — distinct d'une annulation.
+	"Not Received": "non-recu",
 }
 WC_ORDER_STATUS_MAPPING_REVERSE = {v: k for k, v in WC_ORDER_STATUS_MAPPING.items()}
 
