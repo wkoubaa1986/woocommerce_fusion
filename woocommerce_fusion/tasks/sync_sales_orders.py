@@ -872,6 +872,10 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		# 		wc_server.f_n_f_account,
 		# 	)
 		installation_site = False
+		# « Livraison par notre utilitaire » du panier (04/12/2026, tarif aqua_heavy_van) : commande lourde livrée par NOTRE
+		# équipe, pas par Aramex — termes « A la livraison » (notre livreur encaisse) et case « Livraison par notre équipe »,
+		# comme le calcul d'ERPNext (customization_app.frais_livraison.marquer_livraison_equipe).
+		livraison_utilitaire = False
 		if wc_order.shipping_total:
 			installation= False
 			shipping_lines = json.loads(wc_order.shipping_lines)	
@@ -880,6 +884,12 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 			# « Installation à domicile (livraison comprise) » du panier (03/12/2026) : les lignes de main d'œuvre
 			# viennent du calcul d'installation de customization_app, au montant payé sur le site.
 			methode = (shipping_lines[0].get("method_id") or "") if shipping_lines else ""
+			# method_id vaut toujours « aw_custom » (quel que soit le tarif) : le tarif est dans la méta `_aqua_rate` de la
+			# ligne d'expédition ; le titre sert de repli (commandes passées avant cette méta).
+			livraison_utilitaire = bool(shipping_lines) and (
+				any(m.get("key") == "_aqua_rate" and m.get("value") == "aqua_heavy_van"
+					for m in (shipping_lines[0].get("meta_data") or []))
+				or (shipping_lines[0].get("method_title") or "").strip() == "Livraison par notre utilitaire")
 			if methode == "aqua_installation" and float(wc_order.shipping_total or 0) > 0 and _installation_depuis_site:
 				# Hors zone : km aller-retour facturés par le site (méta de la ligne d'expédition).
 				km = next((m.get("value") for m in (shipping_lines[0].get("meta_data") or [])
@@ -903,7 +913,7 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 			else:
 				new_sales_order_line = {
 					"item_code": "Liv",
-					"item_name": "Livraison",
+					"item_name": "Livraison par notre utilitaire" if livraison_utilitaire else "Livraison",
 					"delivery_date": new_sales_order.delivery_date,
 					"qty": 1,
 					"rate": wc_order.shipping_total,
@@ -917,9 +927,11 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		# Installation : le technicien encaisse sur place (comme le portail de rendez-vous).
 		new_sales_order.payment_terms_template = (
 			"A la livraison"
-			if installation_site and frappe.db.exists("Payment Terms Template", "A la livraison")
+			if (installation_site or livraison_utilitaire) and frappe.db.exists("Payment Terms Template", "A la livraison")
 			else "Livraison Aramex"
 		)
+		if livraison_utilitaire and new_sales_order.meta.has_field("custom_livraison_equipe"):
+			new_sales_order.custom_livraison_equipe = 1
 		new_sales_order.custom_type_de_transaction = "Autre"
 		# Handle scenario where Woo Order has no items, then manually set the total
 		if len(new_sales_order.items) == 0:
