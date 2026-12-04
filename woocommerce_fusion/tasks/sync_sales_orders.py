@@ -7,7 +7,7 @@ import frappe
 from erpnext.selling.doctype.sales_order.sales_order import SalesOrder
 from erpnext.selling.doctype.sales_order_item.sales_order_item import SalesOrderItem
 from frappe import _
-from frappe.utils import get_datetime
+from frappe.utils import get_datetime, validate_phone_number
 from frappe.utils.data import add_to_date, cstr, now
 from jsonpath_ng.ext import parse
 
@@ -1101,8 +1101,9 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		address.state = raw_data.get("state")
 		address.pincode = raw_data.get("postcode")
 		# premier numéro normalisé si possible — le champ brut peut porter
-		# plusieurs numéros que le validateur refuserait
-		address.phone = (normaliser_numero(raw_data.get("phone")) or [raw_data.get("phone")])[0]
+		# plusieurs numéros que le validateur refuserait ; illisible → adresse sans
+		# téléphone (jamais la commande perdue, voir telephone_adresse)
+		address.phone = telephone_adresse(raw_data.get("phone"))
 		address.address_title = (
 			customer.customer_name
 			if title_convention == "Customer Name only"
@@ -1130,8 +1131,9 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		address.state = raw_data.get("state")
 		address.pincode = raw_data.get("postcode")
 		# premier numéro normalisé si possible — le champ brut peut porter
-		# plusieurs numéros que le validateur refuserait
-		address.phone = (normaliser_numero(raw_data.get("phone")) or [raw_data.get("phone")])[0]
+		# plusieurs numéros que le validateur refuserait ; illisible → adresse sans
+		# téléphone (jamais la commande perdue, voir telephone_adresse)
+		address.phone = telephone_adresse(raw_data.get("phone"))
 		address.address_title = (
 			{customer.customer_name}
 			if title_convention == "Customer Name only"
@@ -1453,6 +1455,28 @@ def normaliser_numero(telephone_raw):
     # dédoublonnage en préservant l'ordre
     vus = set()
     return [n for n in nums if not (n in vus or vus.add(n))]
+
+
+def telephone_adresse(telephone_raw):
+    """Le téléphone à poser sur une Adresse : le premier numéro normalisé, sinon le
+    texte brut s'il passe le validateur de Frappe, sinon RIEN.
+
+    Un téléphone que le validateur refuse faisait échouer la création de toute la
+    commande, à chaque passage, rattrapage de nuit compris (commande 8789 du
+    03/12/2026, « 7777… » sur 69 chiffres) : au bout de 7 jours le rattrapage ne la
+    voit plus et elle est perdue. Le contact était déjà protégé (create_contact).
+    """
+    nums = normaliser_numero(telephone_raw)
+    if nums:
+        return nums[0]
+    brut = (telephone_raw or "").strip()
+    if not brut:
+        return ""
+    if validate_phone_number(brut):
+        return brut
+    frappe.log_error("WooCommerce Sync: numero invalide",
+                     f"Adresse : telephone {brut[:80]!r} refuse, adresse creee sans numero.")
+    return ""
 
 
 def is_mobile_tunisien(num):
