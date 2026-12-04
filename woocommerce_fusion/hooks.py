@@ -172,7 +172,9 @@ scheduler_events = {
         # corbeille Deleted Document fait foi). Le flux 5 min avance son curseur
         # même quand un job échoue ; ce filet est la garantie de non-perte.
         "0 3 * * *": [
-            "woocommerce_fusion.tasks.sync_sales_orders.reconcile_missing_woocommerce_orders"
+            "woocommerce_fusion.tasks.sync_sales_orders.reconcile_missing_woocommerce_orders",
+            # Statuts (livrée, annulée) renvoyés au site : un envoi échoué est retenté (04/12/2026).
+            "woocommerce_fusion.tasks.sync_sales_orders.relancer_statuts_recents"
         ]
     },
     # "hourly_long": [

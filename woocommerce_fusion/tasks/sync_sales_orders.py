@@ -35,7 +35,10 @@ def run_sales_order_sync_from_hook(doc, method):
 		and not doc.flags.get("created_by_sync", None)
 		and doc.woocommerce_server
 	):
-		frappe.enqueue(run_sales_order_sync, queue="long", sales_order_name=doc.name)
+		# APRÈS le commit : lancé avant, le job lisait la commande d'avant la validation et ne renvoyait
+		# rien au site (04/12/2026, voir CustomSalesOrder.on_change).
+		frappe.enqueue(run_sales_order_sync, queue="long", sales_order_name=doc.name,
+		               enqueue_after_commit=True, job_id=f"wc_so_statut::{doc.name}", deduplicate=True)
 
 
 @frappe.whitelist()
@@ -76,6 +79,10 @@ def run_sales_order_sync(
 
 	elif sales_order_name or sales_order:
 		if not sales_order:
+			if not frappe.db.exists("Sales Order", sales_order_name):
+				# Supprimée depuis la mise en file (« Commandes à traiter » annule puis supprime) : son
+				# annulation part au site par annuler_sur_le_site.
+				return None, None
 			sales_order = frappe.get_doc("Sales Order", sales_order_name)
 		if not sales_order.woocommerce_server:
 			frappe.throw(_("No WooCommerce Server defined for Sales Order {0}").format(sales_order_name))
@@ -134,6 +141,65 @@ def reconcile_missing_woocommerce_orders(jours: int = 7):
 			frappe.log_error("WooCommerce Order Sync Error",
 			                 f"Réconciliation, commande {getattr(wc_order, 'id', '?')}:\n"
 			                 f"{frappe.get_traceback()}")
+
+
+def _dates_comparables(wc_order, sales_order):
+	"""(modification Woo, modification ERPNext), comparables. Woo en GMT (`date_modified_gmt`), ERPNext converti
+	de l'heure système en GMT ; repli sur l'heure locale du site si le GMT manque.
+
+	L'heure locale du site n'est pas celle d'ERPNext (UTC+2 l'été contre Tunis UTC+1, constaté en prod) : en
+	comparant les heures locales, une commande changée dans ERPNext moins d'une heure après le site passait pour
+	plus ancienne et son statut n'était pas renvoyé (04/12/2026)."""
+	from zoneinfo import ZoneInfo
+
+	from frappe.utils import get_system_timezone
+
+	erp = get_datetime(sales_order.modified)
+	gmt = wc_order.get("woocommerce_date_modified_gmt")
+	if not gmt:
+		return get_datetime(wc_order.woocommerce_date_modified), erp
+	erp = erp.replace(tzinfo=ZoneInfo(get_system_timezone())).astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+	return get_datetime(gmt).replace(tzinfo=None), erp
+
+
+# Statuts Woo qu'une annulation venue d'ERPNext peut remplacer (jamais une commande livrée ou remboursée).
+STATUTS_ANNULABLES = {"pending", "processing", "on-hold"}
+
+
+def annuler_sur_le_site(woocommerce_server: str, woocommerce_id) -> str | None:
+	"""Passe la commande du site en « cancelled », SANS commande ERPNext (04/12/2026).
+
+	« Commandes à traiter » annule puis SUPPRIME un brouillon web (client injoignable) : le job de synchro
+	lancé par l'annulation trouvait la commande déjà supprimée, et le site la gardait « processing » (10
+	commandes trouvées le 04/12/2026). Appelée en file après le commit. → le statut posé, ou None."""
+	wc_server = frappe.get_cached_doc("WooCommerce Server", woocommerce_server)
+	if not wc_server.enable_sync:
+		return None
+	nom = generate_woocommerce_record_name_from_domain_and_id(woocommerce_server, woocommerce_id)
+	wc_order = frappe.get_doc({"doctype": "WooCommerce Order", "name": nom})
+	wc_order.load_from_db()
+	if wc_order.status not in STATUTS_ANNULABLES:
+		return None
+	wc_order.status = "cancelled"
+	wc_order.save()
+	return "cancelled"
+
+
+def relancer_statuts_recents(jours: int = 2):
+	"""Filet de nuit des STATUTS : chaque commande web livrée ou annulée dans ERPNext, changée ces derniers jours,
+	est resynchronisée (le statut part au site s'il diffère). Un envoi qui a échoué (site lent, coupure) n'était
+	jamais retenté : 65 commandes livrées dans ERPNext restaient « processing » sur le site (04/12/2026)."""
+	serveurs = [s.name for s in frappe.get_all("WooCommerce Server", filters={"enable_sync": 1})]
+	if not serveurs:
+		return
+	for nom in frappe.get_all("Sales Order", pluck="name", filters={
+		"woocommerce_server": ["in", serveurs], "woocommerce_id": ["is", "set"], "docstatus": ["in", [1, 2]],
+		# Statuts FINAUX seulement : jamais renvoyer « processing » par-dessus un statut posé sur le site.
+		"woocommerce_status": ["in", ["Shipped", "Delivered", "Cancelled"]],
+		"modified": [">=", add_to_date(now(), days=-jours)],
+	}):
+		frappe.enqueue(run_sales_order_sync, queue="long", sales_order_name=nom,
+		               job_id=f"wc_so_statut::{nom}", deduplicate=True)
 
 
 def _nom_deterministe_commande(wc_order):
@@ -300,13 +366,10 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 				self.woocommerce_order.woocommerce_date_modified
 				!= self.sales_order.custom_woocommerce_last_sync_hash
 			):
-				if get_datetime(self.woocommerce_order.woocommerce_date_modified) > get_datetime(
-					self.sales_order.modified
-				):
+				woo, erp = _dates_comparables(self.woocommerce_order, self.sales_order)
+				if woo > erp:
 					self.update_sales_order(self.woocommerce_order, self.sales_order)
-				if get_datetime(self.woocommerce_order.woocommerce_date_modified) < get_datetime(
-					self.sales_order.modified
-				):
+				if woo < erp:
 					self.update_woocommerce_order(self.woocommerce_order, self.sales_order)
 
 			# If the Sales Order exists and has been submitted in the mean time, sync Payment Entries

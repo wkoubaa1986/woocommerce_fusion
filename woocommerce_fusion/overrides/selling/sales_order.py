@@ -79,7 +79,12 @@ class CustomSalesOrder(SalesOrder):
 						frappe.db.set_value(
 							"Sales Order", self.name, "woocommerce_status", mapping.woocommerce_sales_order_status
 						)
-						frappe.enqueue(run_sales_order_sync, queue="long", sales_order_name=self.name)
+						# APRÈS le commit (04/12/2026) : lancé avant, le job lisait la commande d'avant (statut
+						# Processing, comme le site) et ne renvoyait rien ; 65 commandes livrées dans ERPNext
+						# restaient « processing » sur le site.
+						frappe.enqueue(run_sales_order_sync, queue="long", sales_order_name=self.name,
+						               enqueue_after_commit=True, job_id=f"wc_so_statut::{self.name}",
+						               deduplicate=True)
 
 
 @frappe.whitelist()
