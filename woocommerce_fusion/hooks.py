@@ -138,8 +138,12 @@ doc_events = {
 	# La bascule de « Rupture de stock (site web) » pousse l'état au site tout
 	# de suite (modèle -> toutes ses variantes). Volontairement distinct du
 	# run_item_sync_from_hook ci-dessus, resté débranché.
+	# Article désactivé → son produit passe en brouillon sur le site ; réactivé → republié (13/12/2026).
 	"Item": {
-		"on_update": "woocommerce_fusion.tasks.stock_update.pousser_rupture_depuis_fiche",
+		"on_update": [
+			"woocommerce_fusion.tasks.stock_update.pousser_rupture_depuis_fiche",
+			"woocommerce_fusion.tasks.produit_desactive.suivre_desactivation",
+		],
 	},
 }
 
@@ -175,6 +179,10 @@ scheduler_events = {
             "woocommerce_fusion.tasks.sync_sales_orders.reconcile_missing_woocommerce_orders",
             # Statuts (livrée, annulée) renvoyés au site : un envoi échoué est retenté (04/12/2026).
             "woocommerce_fusion.tasks.sync_sales_orders.relancer_statuts_recents"
+        ],
+        # Filet : un article désactivé dont le produit est encore publié passe en brouillon (13/12/2026).
+        "30 2 * * *": [
+            "woocommerce_fusion.tasks.produit_desactive.reconcilier_articles_desactives"
         ]
     },
     # "hourly_long": [
