@@ -5,11 +5,12 @@ Depuis frappe-bench/sites
 """
 
 from contextlib import ExitStack
-from uuid import uuid4
 from unittest.mock import patch
+from uuid import uuid4
 
 import frappe
 
+from woocommerce_fusion.tasks import copies_articles
 from woocommerce_fusion.tasks.copies_articles import TEXTES
 from woocommerce_fusion.tasks.separer_produits import PAIRES, separer
 
@@ -24,6 +25,79 @@ def fichiers(code):
 		"File", filters={"attached_to_doctype": "Item", "attached_to_name": code},
 		fields=["name", "file_url", "attached_to_field", "custom_treated_ai", "custom_wp_id", "modified"],
 	)
+
+
+def dupliquer(original, code, etat_attendu):
+	avant = fichiers(original.name)
+	original.reload()
+	copie = frappe.copy_doc(original, ignore_no_copy=False)
+	verifier(not copie.woocommerce_servers, "La table WooCommerce devrait être no_copy.")
+	copie.set("__wcf_copie_de", original.name)  # même signal que les deux commandes du Desk
+	copie.item_code = code
+	copie.item_name = "Copie de recette"
+	copie.image = original.image
+	copie.update(dict.fromkeys(TEXTES, "ancien texte"))
+	copie.custom_generate_seo = 0
+	copie.insert()
+	copie.reload()
+	verifier(all(not copie.get(champ) for champ in TEXTES) and copie.custom_generate_seo, "Textes ou case SEO.")
+	jointe, = fichiers(copie.name)
+	verifier(jointe.name not in {f.name for f in avant} and jointe.attached_to_field == "image",
+		"La copie doit avoir son File.")
+	verifier(jointe.file_url == copie.image == original.image, "Photo différente.")
+	verifier(jointe.custom_treated_ai == etat_attendu and not jointe.custom_wp_id,
+		f"État de retouche incorrect ou ID WordPress hérité pour {code}.")
+	verifier(fichiers(original.name) == avant, "La fiche File d’origine a changé.")
+	return copie
+
+
+def verifier_refus(copie, original):
+	try:
+		copie.save()
+	except frappe.ValidationError as exc:
+		verifier(original.name in str(exc), "Le refus doit nommer l’article détenteur.")
+		frappe.clear_messages()
+		copie.reload()
+	else:
+		raise AssertionError("ID déjà pris accepté.")
+
+
+def verifier_liens(original, copie, serveur, produit):
+	copie.set("woocommerce_servers", [{"woocommerce_server": serveur, "enabled": 1}])
+	copie.save()  # ID vide permis
+	copie.reload()
+
+	# Reconstituer une paire ancienne uniquement sur les deux témoins de cette transaction.
+	frappe.db.set_value("Item WooCommerce Server", copie.woocommerce_servers[0].name, "woocommerce_id", produit)
+	with patch.object(copies_articles, "proprietaires", wraps=copies_articles.proprietaires) as recherche:
+		for article in (original, copie):
+			article.reload()
+			article.description = "Description de recette"
+			article.save()
+			article.reload()
+			verifier(article.woocommerce_servers[0].woocommerce_id == produit, "Lien historique perdu.")
+		recherche.assert_not_called()
+
+	copie.woocommerce_servers[0].woocommerce_id = None
+	copie.save()
+	copie.reload()
+	copie.woocommerce_servers[0].woocommerce_id = produit
+	verifier_refus(copie, original)
+
+	copie.woocommerce_servers[0].enabled = 0
+	copie.woocommerce_servers[0].woocommerce_id = produit
+	copie.save()
+	copie.reload()
+	copie.woocommerce_servers[0].enabled = 1
+	verifier_refus(copie, original)
+
+	copie.disabled = 1
+	copie.woocommerce_servers[0].enabled = 1
+	copie.save()
+	copie.reload()
+	copie.disabled = 0
+	verifier_refus(copie, original)
+	print("Paire historique modifiable, ID vide permis, remise de l’ID et réactivations refusées.")
 
 
 def recette(prefixe):
@@ -42,39 +116,26 @@ def recette(prefixe):
 	photo, = fichiers(original.name)
 	frappe.db.set_value("File", photo.name, {"custom_treated_ai": 1, "custom_wp_id": 45})
 	avant = fichiers(original.name)
-	original.reload()
-	copie = frappe.copy_doc(original, ignore_no_copy=False)
-	verifier(not copie.woocommerce_servers, "La table WooCommerce devrait être no_copy.")
-	copie.set("__wcf_copie_de", original.name)  # même signal que les deux commandes du Desk
-	copie.item_code = prefixe + "-B"
-	copie.item_name = "Copie de recette"
-	copie.image = original.image
-	copie.update(dict.fromkeys(TEXTES, "ancien texte"))
-	copie.custom_generate_seo = 0
-	copie.insert()
-	copie.reload()
-	verifier(all(not copie.get(champ) for champ in TEXTES) and copie.custom_generate_seo, "Textes ou case SEO.")
-	jointe, = fichiers(copie.name)
-	verifier(jointe.name != photo.name and jointe.attached_to_field == "image", "La copie doit avoir son File.")
-	verifier(jointe.file_url == copie.image == original.image, "Photo différente.")
-	verifier(jointe.custom_treated_ai and not jointe.custom_wp_id, "État de retouche ou ID WordPress hérité.")
-
-	copie.set("woocommerce_servers", [{"woocommerce_server": serveur, "enabled": 1}])
-	copie.save()  # ID vide permis
-	copie.reload()
-	copie.woocommerce_servers[0].woocommerce_id = produit
-	try:
-		copie.save()
-	except frappe.ValidationError as exc:
-		verifier(original.name in str(exc), "Le refus doit nommer l’article détenteur.")
-		frappe.clear_messages()
-	else:
-		raise AssertionError("ID déjà pris accepté.")
+	copie = dupliquer(original, prefixe + "-B", 1)
+	jointes = fichiers(copie.name)
+	verifier_liens(original, copie, serveur, produit)
 	verifier(fichiers(original.name) == avant, "La fiche File d’origine a changé.")
-	verifier(fichiers(copie.name) == [jointe], "Fiche File supplémentaire ou modifiée.")
+	verifier(fichiers(copie.name) == jointes, "Fiche File supplémentaire ou modifiée.")
 	original.reload()
 	verifier(original.custom_seo_title == "texte-source", "Le texte de l’original a changé.")
-	print("Copie, six textes, SEO, photo indépendante, ID vide et refus de l’ID partagé OK.")
+
+	frappe.db.set_value("File", photo.name, "custom_treated_ai", 0)
+	brute = dupliquer(original, prefixe + "-C", 0)
+	frappe.db.set_value("File", photo.name, "custom_treated_ai", 1)
+	# La copie a déjà son propre File, toujours en attente malgré la retouche de l’original.
+	copies_articles.photo_propre(brute, original.name)
+	jointe, = fichiers(brute.name)
+	verifier(jointe.custom_treated_ai == 0, "État de la photo propre à la copie écrasé.")
+
+	# Seule l’adresse change. Le File traité de l’original porte encore l’ancienne adresse.
+	frappe.db.set_value("Item", original.name, "image", f"https://example.invalid/{prefixe}-sans-fiche.jpg")
+	dupliquer(original, prefixe + "-D", 0)
+	print("Six textes, SEO, photos traitée, brute, déjà jointe et sans File source OK.")
 
 	lignes = separer()
 	verifier([r["produit"] for r in lignes] == [p[0] for p in PAIRES], "Périmètre de l’aperçu.")
@@ -84,7 +145,7 @@ def recette(prefixe):
 
 
 def main():
-	prefixe = "WCF60-" + uuid4().hex[:10]
+	prefixe = "WCF62-" + uuid4().hex[:10]
 	frappe.init(site="mysite.localhost")
 	try:
 		verifier(frappe.local.site == "mysite.localhost" and frappe.conf.developer_mode, "DEV uniquement.")

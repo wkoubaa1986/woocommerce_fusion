@@ -129,7 +129,12 @@ def _traiter(ligne, appliquer):
 	ligne.update(id_copie=nouveau, etape="vérification de la copie")
 	fiche = _verifier_site(api, copie, serveur, nouveau)
 	if photo and not cint(photo.get("custom_hors_site")):
-		media = frappe.db.get_value("File", photo.name, "custom_wp_id")
+		# La retouche détache la photo brute et remplace l’image principale de la copie.
+		fichier = photo.name if cint(photo.custom_treated_ai) else {
+			"attached_to_doctype": "Item", "attached_to_name": copie.name, "attached_to_field": "image",
+			"file_url": copie.image, "custom_treated_ai": 1,
+		}
+		media = frappe.db.get_value("File", fichier, "custom_wp_id")
 		images = fiche.get("images") or [fiche.get("image") or {}]
 		if not media or not any(str(image.get("id")) == str(media) for image in images):
 			raise Arret("Le site ne confirme pas la photo de la copie.")

@@ -15,8 +15,8 @@ TEXTES = (
 	"custom_web_long_description",
 )
 
-# La synchronisation réenregistre l’original, y compris pendant le traitement
-# des images. Seule la séparation manuelle peut tolérer sa paire historique.
+# Pendant la séparation manuelle, borner l’exception à la paire vérifiée
+# si la synchronisation réenregistre l’original sans état antérieur.
 _paire_en_cours = ContextVar("wcf_paire_en_cours", default=None)
 
 
@@ -65,20 +65,21 @@ def photo_propre(doc, source):
 	else:
 		# Liste positive : aucun identifiant WP, titre, historique de retouche
 		# ou lien vers l’image d’avant ne doit accompagner la photo.
-		champs = ["file_name", "file_size", "content_hash"]
+		champs = ["file_name", "file_size", "content_hash", "custom_treated_ai"]
 		if frappe.get_meta("File").has_field("custom_hors_site"):
 			champs.append("custom_hors_site")
-		infos = frappe.db.get_value("File", dict(filtres, attached_to_name=source), champs, as_dict=True)
+		infos = frappe.db.get_value("File", dict(filtres, attached_to_name=source), champs, as_dict=True) or {}
+		# Sans fiche source à cette adresse, la retouche reste à faire.
+		infos["custom_treated_ai"] = cint(infos.get("custom_treated_ai"))
 		fiche = frappe.get_doc({
 			"doctype": "File", "file_url": doc.image, "attached_to_doctype": "Item",
-			"attached_to_name": doc.name, **(infos or {}),
+			"attached_to_name": doc.name, **infos,
 		})
 		# Comme File.create_attachment_copy : pas de réécriture du fichier sur disque.
 		fiche.flags.copy_from_existing_file = True
 
 	fiche.attached_to_field = "image"
 	fiche.custom_wp_id = None
-	fiche.custom_treated_ai = 1
 	fiche.custom_wp_title = None
 	fiche.custom_wp_alternative = (doc.item_name or doc.name)[:120]
 	if propre:
@@ -111,8 +112,7 @@ def verifier_liens(doc, method=None):
 	"""validate, y compris pendant un import et à la réactivation d’un article."""
 	if cint(doc.disabled):
 		return
-	# Ne pas prendre de verrous sur les autres liens pour une simple
-	# modification de libellé. L’unicité reste contrôlée à chaque sauvegarde.
+	# Une paire historique reste modifiable tant que son lien actif ne change pas.
 	avant = doc.get_doc_before_save()
 	existants = set()
 	if avant and not cint(avant.disabled):
@@ -128,8 +128,12 @@ def verifier_liens(doc, method=None):
 		if not produit:
 			lien.woocommerce_id = None
 			continue
-		for autre in proprietaires(serveur, produit, verrouiller=(serveur, produit) not in existants):
-			if autre == doc.name or _paire_en_cours.get() == (serveur, produit, doc.name, autre):
+		if (serveur, produit) in existants:
+			continue
+		for autre in proprietaires(serveur, produit, verrouiller=True):
+			if autre == doc.name:
+				continue
+			if avant is None and _paire_en_cours.get() == (serveur, produit, doc.name, autre):
 				continue
 			frappe.throw(
 				f"Le produit WooCommerce {escape(produit)} de {escape(serveur)} est déjà lié à "

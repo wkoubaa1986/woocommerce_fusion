@@ -89,34 +89,50 @@ class TestCopie(unittest.TestCase):
 			copies.joindre_photo(self.doc)
 		self.f.db.get_value.assert_not_called()
 
-	def test_fiche_propre_y_compris_si_photo_deja_attachee(self):
-		fiche = Doc(name="copie", custom_wp_id=45, save=Mock(), attached_to_doctype="Item",
-			attached_to_name=self.doc.name, file_url=self.doc.image)
-		self.f.get_doc.return_value = fiche
-		self.f.db.get_value.return_value = fiche.name
-		copies.photo_propre(self.doc, "SOURCE")
-		self.assertEqual(self.f.db.get_value.call_args.args[1]["attached_to_name"], self.doc.name)
-		self.assertEqual(fiche.attached_to_field, "image")
-		self.assertIsNone(fiche.custom_wp_id)
-		self.assertEqual(fiche.custom_treated_ai, 1)
-		fiche.save.assert_called_once()
+	def test_paire_conserve_etat_de_sa_propre_photo(self):
+		for etat in (0, 1):
+			with self.subTest(etat=etat):
+				fiche = Doc(name="copie", custom_wp_id=45, custom_treated_ai=etat, save=Mock(),
+					attached_to_doctype="Item", attached_to_name=self.doc.name, file_url=self.doc.image)
+				self.f.get_doc.return_value = fiche
+				self.f.db.get_value.side_effect = [fiche.name]  # aucune lecture de la source
+				copies.photo_propre(self.doc, "SOURCE")
+				self.assertEqual(self.f.db.get_value.call_args.args[1]["attached_to_name"], self.doc.name)
+				self.assertEqual(fiche.attached_to_field, "image")
+				self.assertIsNone(fiche.custom_wp_id)
+				self.assertEqual(fiche.custom_treated_ai, etat)
+				fiche.save.assert_called_once()
 
-	def test_premiere_synchro_media_independant_sans_retouche(self):
+	def _copier_photo(self, source):
 		copies.preparer_copie(self.doc)
-		self.f.db.get_value.side_effect = [None, dict(file_name="photo.jpg", content_hash="hash")]
+		self.f.db.get_value.side_effect = [None, source]
 		fiche = Doc(name="nouveau", flags=_dict(), insert=Mock(), save=Mock())
 		self.f.get_doc.side_effect = fiche.update
 		copies.joindre_photo(self.doc)
+		_, filtres, champs = self.f.db.get_value.call_args.args
+		self.assertEqual(filtres, dict(attached_to_doctype="Item", attached_to_name="SOURCE",
+			file_url=self.original.image, is_folder=0))
+		self.assertIn("custom_treated_ai", champs)
+		self.assertNotIn("custom_wp_id", champs)
 		fiche.insert.assert_called_once()
 		self.assertTrue(fiche.flags.copy_from_existing_file)
 		self.assertEqual(fiche.attached_to_name, "A/B")
 		self.assertEqual(fiche.file_url, self.original.image)
-		self.assertEqual(fiche.content_hash, "hash")
 		self.assertIsNone(fiche.custom_wp_id)
-		self.assertEqual(fiche.custom_treated_ai, 1)
 		self.assertNotIn("custom_image_avant", fiche)
 		self.original.save.assert_not_called()
+		return fiche
 
+	def test_photo_en_attente(self):
+		fiche = self._copier_photo(dict(custom_treated_ai=0, custom_hors_site=1))
+		self.assertEqual(fiche.custom_treated_ai, 0)
+		self.assertEqual(fiche.custom_hors_site, 1)
+
+	def test_sans_fiche_source_photo_en_attente(self):
+		fiche = self._copier_photo(None)
+		self.assertEqual(fiche.custom_treated_ai, 0)
+
+	def _synchroniser_photo(self, fiche):
 		# Vraies boucles de traitement et d’envoi, faux File et faux site.
 		self.enterContext(patch("frappe.local.flags", _dict(), create=True))
 		api = Mock()
@@ -137,8 +153,26 @@ class TestCopie(unittest.TestCase):
 		fichiers.get_doc.side_effect = [self.doc, fiche]
 		fichiers.get_all.return_value = [fiche]
 		sync._upload_item_images_to_wp_and_attach(api, self.doc, {"id": 123})
-		ia.assert_not_called()
 		alt.assert_not_called()
+		return api, wp, f, ia
+
+	def test_photo_brute_jamais_envoyee_si_retouche_refusee(self):
+		fiche = self._copier_photo(dict(file_name="photo.jpg", custom_treated_ai=0))
+		fiche.get_content = Mock(return_value=b"brute")
+		with patch.object(images, "_gemini_retoucher", return_value=(None, False, "refus")) as retoucher:
+			api, wp, f, ia = self._synchroniser_photo(fiche)
+		retoucher.assert_called_once_with(ia.return_value, b"brute")
+		self.assertEqual(fiche.custom_treated_ai, 0)
+		wp.upload_media_from_url.assert_not_called()
+		f.db.set_value.assert_not_called()
+		api.put.assert_not_called()
+
+	def test_premiere_synchro_media_independant_sans_retouche(self):
+		fiche = self._copier_photo(dict(file_name="photo.jpg", content_hash="hash", custom_treated_ai=1))
+		self.assertEqual(fiche.content_hash, "hash")
+		self.assertEqual(fiche.custom_treated_ai, 1)
+		api, wp, f, ia = self._synchroniser_photo(fiche)
+		ia.assert_not_called()
 		self.assertEqual(fiche.custom_wp_title, "A-B_1")
 		wp.upload_media_from_url.assert_called_once()
 		wp.delete_media_by_ids.assert_called_once_with([46])
@@ -174,13 +208,42 @@ class TestLiens(unittest.TestCase):
 		copies.verifier_liens(self.doc)
 		self.f.throw.assert_not_called()
 
-	def test_verrou_lors_de_la_reactivation(self):
+	def test_paire_historique_inchangee_sans_requete(self):
+		ancien = Doc(self.lien, woocommerce_id="42")
+		self.doc._avant = article(woocommerce_servers=[ancien])
+		self.doc.description = "Autre description"
+		self.f.db.sql_list.return_value = [self.doc.name, "AUTRE"]
+		copies.verifier_liens(self.doc)
+		self.f.db.sql_list.assert_not_called()
+
+	def test_refus_avec_verrou_des_nouveaux_liens_actifs(self):
+		self.f.db.sql_list.return_value = ["ORIGINAL"]
+		for cas, avant in (
+			("ajout", article(woocommerce_servers=[])),
+			("ID remis", article(woocommerce_servers=[Doc(self.lien, woocommerce_id=None)])),
+			("ID changé", article(woocommerce_servers=[Doc(self.lien, woocommerce_id="43")])),
+			("serveur changé", article(woocommerce_servers=[Doc(self.lien, woocommerce_server="autre")])),
+			("lien réactivé", article(woocommerce_servers=[Doc(self.lien, enabled=0)])),
+			("article réactivé", article(woocommerce_servers=[self.lien], disabled=1)),
+		):
+			with self.subTest(cas=cas):
+				self.doc._avant = avant
+				self.f.db.sql_list.reset_mock()
+				with self.assertRaisesRegex(ValueError, "ORIGINAL"):
+					copies.verifier_liens(self.doc)
+				self.f.db.sql_list.assert_called_once()
+				requete, params = self.f.db.sql_list.call_args.args
+				self.assertIn("FOR UPDATE", requete)
+				self.assertEqual(params, ("boutique", "42"))
+
+	def test_paire_historique_ne_masque_pas_un_autre_conflit(self):
 		self.doc._avant = article(woocommerce_servers=[self.lien])
-		copies.verifier_liens(self.doc)
-		self.assertNotIn("FOR UPDATE", self.f.db.sql_list.call_args.args[0])
-		self.doc._avant.disabled = 1
-		copies.verifier_liens(self.doc)
-		self.assertIn("FOR UPDATE", self.f.db.sql_list.call_args.args[0])
+		self.doc.woocommerce_servers.append(Doc(self.lien, woocommerce_server="deuxieme"))
+		self.f.db.sql_list.return_value = ["AUTRE"]
+		with self.assertRaisesRegex(ValueError, "AUTRE"):
+			copies.verifier_liens(self.doc)
+		self.f.db.sql_list.assert_called_once()
+		self.assertEqual(self.f.db.sql_list.call_args.args[1], ("deuxieme", "42"))
 
 	def test_desactive_lien_inactif_et_id_vide(self):
 		self.doc.disabled = 1

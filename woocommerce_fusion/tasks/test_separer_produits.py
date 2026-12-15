@@ -31,7 +31,8 @@ class TestSeparation(unittest.TestCase):
 		self.docs = {nom: document(nom, produit) for produit, a, b in manuel.PAIRES for nom in (a, b)}
 		self.f.get_doc.side_effect = lambda dt, nom, **kw: self.docs[nom]
 		self.enterContext(patch.object(copies, "proprietaires", side_effect=self.proprietaires))
-		self.photo = self.enterContext(patch.object(copies, "photo_propre", return_value=Doc(name="photo")))
+		photo = Doc(name="photo", custom_treated_ai=1)
+		self.photo = self.enterContext(patch.object(copies, "photo_propre", return_value=photo))
 		self.journal = []
 		self.api = Mock()
 		self.api.get.side_effect = self.lire
@@ -136,6 +137,16 @@ class TestSeparation(unittest.TestCase):
 			copies.verifier_liens(self.docs[self.a])
 		self.photo.assert_not_called()
 
+	def test_separation_ne_permet_pas_de_retablir_un_lien_supprime(self):
+		def remettre_lien(item, strict):
+			item.item._avant = document(self.a, None)
+			copies.verifier_liens(item.item)
+
+		self.synchro.side_effect = remettre_lien
+		self.assertIn("ValueError", manuel.separer(1)[0]["erreur"])
+		self.assertIsNone(copies._paire_en_cours.get())
+		self.photo.assert_not_called()
+
 	def test_mauvais_sku_aucune_modification_de_la_copie(self):
 		reponse = Mock(status_code=200)
 		reponse.json.return_value = {"sku": self.b, "id": int(self.produit)}
@@ -160,6 +171,26 @@ class TestSeparation(unittest.TestCase):
 		self.assertEqual(len(r), 1)
 		self.assertIn("photo", r[0]["erreur"])
 		self.assertEqual(self.synchro.call_count, 2)
+
+	def test_verification_du_nouveau_fichier_apres_retouche(self):
+		copie = self.docs[self.b]
+		self.photo.return_value = Doc(name="brute", file_url=copie.image, custom_treated_ai=0)
+		copie.reload.side_effect = lambda: copie.update(image="/files/retouche.jpg")
+
+		def valeur(dt, filtres, champ):
+			if dt != "File":
+				return 1
+			# La retouche détache la fiche brute. Seule sa remplaçante porte le média envoyé.
+			if champ == "custom_wp_id" and filtres == {
+				"attached_to_doctype": "Item", "attached_to_name": self.b, "attached_to_field": "image",
+				"file_url": "/files/retouche.jpg", "custom_treated_ai": 1,
+			}:
+				return 90
+
+		self.f.db.get_value.side_effect = valeur
+		with patch.object(manuel, "PAIRES", manuel.PAIRES[:1]):
+			resultat = manuel.separer(1)
+		self.assertEqual(resultat[0]["etat"], "séparés", resultat)
 
 	def test_changement_pendant_la_synchro(self):
 		def modifier(chemin):
