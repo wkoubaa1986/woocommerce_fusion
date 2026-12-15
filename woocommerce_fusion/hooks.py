@@ -140,6 +140,9 @@ doc_events = {
 	# run_item_sync_from_hook ci-dessus, resté débranché.
 	# Article désactivé → son produit passe en brouillon sur le site ; réactivé → republié (13/12/2026).
 	"Item": {
+		"before_insert": "woocommerce_fusion.tasks.copies_articles.preparer_copie",
+		"after_insert": "woocommerce_fusion.tasks.copies_articles.joindre_photo",
+		"validate": "woocommerce_fusion.tasks.copies_articles.verifier_liens",
 		"on_update": [
 			"woocommerce_fusion.tasks.stock_update.pousser_rupture_depuis_fiche",
 			"woocommerce_fusion.tasks.produit_desactive.suivre_desactivation",

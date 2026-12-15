@@ -3284,6 +3284,13 @@ def _generate_wp_alt(image_bytes: bytes, it, locale: str = "fr") -> str:
 
     return alt
 
+
+def code_pour_fichier(code: str) -> str:
+    """Un composant de nom, même après décodage de l'URL par Frappe."""
+    nom = re.sub(r'[/\\%?#:"<>|*\x00-\x1f]', "-", code).strip(" .")
+    return nom.encode("utf-8")[:180].decode("utf-8", "ignore") or "article"
+
+
 @frappe.whitelist()
 def treat_left_item_images(item_name: str, max_images: int = 10, preserve_order: int = 1):
     """
@@ -3295,7 +3302,7 @@ def treat_left_item_images(item_name: str, max_images: int = 10, preserve_order:
           * (optional) copy creation timestamp so it stays "in its place"
     """
     it = frappe.get_doc("Item", item_name)
-    gemini_client = _get_gemini_client()
+    gemini_client = None
     rows = frappe.get_all(
         "File",
         filters={"attached_to_doctype": "Item", "attached_to_name": it.name},
@@ -3327,7 +3334,7 @@ def treat_left_item_images(item_name: str, max_images: int = 10, preserve_order:
         old_doc = frappe.get_doc("File", old_id)
             # ✅ Always ensure WP fields exist (independent from treated)
         if hasattr(old_doc, "custom_wp_title") and not (old_doc.custom_wp_title or "").strip():
-            old_doc.custom_wp_title = f"{it.name}_{i}"  # or item_code-i
+            old_doc.custom_wp_title = f"{code_pour_fichier(it.name)}_{i}"
 
         if hasattr(old_doc, "custom_wp_alternative") and not (old_doc.custom_wp_alternative or "").strip():
             try:
@@ -3347,6 +3354,8 @@ def treat_left_item_images(item_name: str, max_images: int = 10, preserve_order:
         old_bytes = old_doc.get_content()
 
         # treat with gemini
+        if gemini_client is None:
+            gemini_client = _get_gemini_client()
         new_bytes, retouchee, raison = _gemini_retoucher(gemini_client, old_bytes)
         if not retouchee:
             # ⚠️ Retouche refusée (23/11/2026) : avant, l'image d'origine était quand même enregistrée comme
@@ -3377,7 +3386,7 @@ def _remplacer_par_retouche(it, old_doc, new_bytes: bytes, rang: int, image_prin
     ext = ".jpg"
 
     # create NEW treated file attached to same item
-    new_name = f"{it.name}_{str(rang)}{ext}"
+    new_name = f"{code_pour_fichier(it.name)}_{rang}{ext}"
     new_doc = save_file(
         fname=new_name,
         content=new_bytes,
@@ -3570,7 +3579,7 @@ def proposer_retouches(item_name: str, fichiers: list, consignes: dict | None = 
             continue
         # Fiche Fichier créée directement, jointe à rien (dt=None, dn=None) : l'outil `save_file` écrit le fichier
         # deux fois sous deux noms, et le second resterait sur le disque après un refus.
-        fiche = frappe.get_doc({"doctype": "File", "file_name": "proposition-%s-%s.webp" % (it.name, frappe.generate_hash(length=10)),
+        fiche = frappe.get_doc({"doctype": "File", "file_name": "proposition-%s-%s.webp" % (code_pour_fichier(it.name), frappe.generate_hash(length=10)),
                                 "content": octets, "is_private": 0})
         fiche.insert(ignore_permissions=True)
         propositions.append({"ancien": nom, "ancien_url": url, "proposition": fiche.name, "proposition_url": fiche.file_url,
@@ -3752,7 +3761,7 @@ def proposer_compositions_par_article(travaux: dict, consigne: str | None = None
         if not reussie:
             sortie[code] = {"echec": raison}
             continue
-        fiche = frappe.get_doc({"doctype": "File", "file_name": "proposition-%s-%s.webp" % (code, frappe.generate_hash(length=10)),
+        fiche = frappe.get_doc({"doctype": "File", "file_name": "proposition-%s-%s.webp" % (code_pour_fichier(code), frappe.generate_hash(length=10)),
                                 "content": image, "is_private": 0})
         fiche.insert(ignore_permissions=True)
         sortie[code] = {"composition": 1, "ancien": None, "ancien_url": "", "sources": adresses,
@@ -3767,7 +3776,7 @@ def _ajouter_image_composee(it, octets: bytes) -> dict:
     existantes = [r for r in frappe.get_all("File", filters={"attached_to_doctype": "Item", "attached_to_name": it.name, "is_folder": 0},
                                             fields=["name", "file_url", "file_name"] + champs_de_rangement())
                   if _is_image_url(r.get("file_url"), r.get("file_name"))]
-    fiche = save_file(fname="%s_%d.jpg" % (it.name, len(existantes) + 1), content=octets, dt="Item", dn=it.name, is_private=0)
+    fiche = save_file(fname="%s_%d.jpg" % (code_pour_fichier(it.name), len(existantes) + 1), content=octets, dt="Item", dn=it.name, is_private=0)
     if hasattr(fiche, "custom_treated_ai"):
         fiche.custom_treated_ai = 1            # produite par l'IA et vérifiée : elle part sur le site telle quelle
     if CHAMP_ORDRE in champs_de_rangement() and any(int(r.get(CHAMP_ORDRE) or 0) for r in existantes):

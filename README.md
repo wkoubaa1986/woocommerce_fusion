@@ -7,6 +7,34 @@ WooCommerce connector for ERPNext v15
 
 This app allows you to synchronise your ERPNext site with **multiple** WooCommerce websites
 
+### Aqua World · 3.11.8
+
+Dans le Desk, les deux commandes **Dupliquer** d’un article transmettent la référence de départ
+dans `__wcf_copie_de`. Le serveur vérifie le droit de lecture, vide les six textes du site et coche
+**Générer SEO**. Une création ordinaire ou un import sans cette référence reste inchangé.
+Une copie Python qui souhaite le même comportement utilise `frappe.copy_doc(original, ignore_no_copy=False)`
+puis `copie.set("__wcf_copie_de", original.name)` avant insertion.
+
+Si la photo principale est conservée, son contenu est réutilisé avec une fiche File propre à la copie.
+Elle part à la première synchronisation sous un nouvel identifiant WordPress, sans nouvelle retouche.
+Le choix explicite **Ne pas envoyer sur le site** reste respecté. Une photo remplacée à la saisie
+suit le traitement habituel. Les noms de retouches et de compositions acceptent les codes contenant une barre oblique.
+
+Deux articles actifs ne peuvent plus partager un identifiant WooCommerce actif sur un même serveur.
+Un identifiant vide demande la création d’un produit. La fonction manuelle
+`woocommerce_fusion.tasks.separer_produits.separer` est réservée à Administrator et System Manager.
+Son aperçu par défaut vérifie localement les paires des produits 7483, 2096 et 1368.
+Avec `appliquer=1`, elle synchronise l’original, relit son SKU sur le site, prépare et synchronise la copie,
+puis vérifie son produit et sa photo. Ce mode utilise les services réels du connecteur et exige
+l’accord du propriétaire. Il s’arrête à la première erreur. Les actions déjà réalisées sur le site
+et les étapes déjà validées en base subsistent. Contrôler le compte rendu avant une reprise.
+Une paire déjà séparée est ignorée. Si le lien est vide, vérifier le SKU sur le site avant toute nouvelle création.
+
+La recette locale se lance depuis `frappe-bench/sites` avec
+`../env/bin/python ../apps/woocommerce_fusion/woocommerce_fusion/tasks/check_copies_articles_dev.py`.
+Elle utilise uniquement le DEV, bloque les appels HTTP, teste la copie et le refus d’un lien partagé,
+lit l’aperçu puis annule la transaction.
+
 ### Features
 
 - [Sales Order Synchronisation](https://woocommerce-fusion-docs.finfoot.tech/features/sales-order)

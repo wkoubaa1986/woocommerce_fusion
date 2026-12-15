@@ -1,3 +1,23 @@
+// Le bouton d’ERPNext et le menu de Frappe passent par copy_doc. Le serveur
+// ne reçoit autrement aucune indication de l’article dont on est parti.
+(() => {
+	const copier = frappe.model.copy_doc;
+	if (copier.wcf_copie_article) return;
+	frappe.model.copy_doc = function (doc, amendement, parent, ...args) {
+		const copie = copier.call(this, doc, amendement, parent, ...args);
+		if (doc.doctype === "Item" && doc.name && !doc.__islocal && !amendement && !parent) {
+			copie.__wcf_copie_de = doc.name;
+			for (const champ of ["custom_seo_title", "custom_seo_slug", "custom_seo_meta_description",
+				"custom_seo_keywords", "custom_web_short_description", "custom_web_long_description"]) {
+				copie[champ] = "";
+			}
+			copie.custom_generate_seo = 1;
+		}
+		return copie;
+	};
+	frappe.model.copy_doc.wcf_copie_article = true;
+})();
+
 frappe.ui.form.on('Item', {
 	refresh: function(frm) {
 		// Add a custom button to sync Item Stock with WooCommerce

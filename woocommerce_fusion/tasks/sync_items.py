@@ -135,7 +135,7 @@ def _safe_json_list(value, *, default=None):
 
 
 
-def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict) -> list[dict]:
+def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict, *, strict=False) -> list[dict]:
     """
     Rules:
     - Use ERPNext File attachments as the source of truth.
@@ -160,7 +160,9 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict) -> list
     dedupe_item_images(item_name=item.item_code, dry_run=DRY_RUN, detach_missing=True)
     item.reload()
 
-    treat_left_item_images(item_name=item.item_code)
+    traitement = treat_left_item_images(item_name=item.item_code)
+    if strict and traitement.get("failed_count"):
+        raise ValueError("Échec du traitement des photos.")
     item.reload()
 
     # -------- Helpers --------
@@ -250,8 +252,13 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict) -> list
 
     # -------- Fetch WC product current images --------
     try:
-        wc_product_json = wc_api.get(link_site).json()
+        lecture = wc_api.get(link_site)
+        if strict:
+            lecture.raise_for_status()
+        wc_product_json = lecture.json()
     except Exception:
+        if strict:
+            raise
         frappe.log_error("Failed to fetch WC product", frappe.get_traceback())
         wc_product_json = {}
 
@@ -379,12 +386,26 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict) -> list
     # Delete WC-attached images that are NOT referenced by ERPNext Files
     unused_on_wc = sorted(list(wc_attached_media_ids - erp_wp_ids))
     if unused_on_wc:
+        # Une ancienne copie peut encore afficher le média de l’original.
+        # Le détacher de la galerie suffit : ne jamais supprimer ce média partagé.
+        partages = frappe.get_all(
+            "File",
+            filters={"attached_to_doctype": "Item", "attached_to_name": ["!=", item.name],
+                     "custom_wp_id": ["in", unused_on_wc]},
+            pluck="custom_wp_id",
+        )
+        unused_on_wc = sorted(set(unused_on_wc) - {cint(valeur) for valeur in partages})
+    if unused_on_wc:
         try:
-            wp_media.delete_media_by_ids(unused_on_wc)
+            suppression = wp_media.delete_media_by_ids(unused_on_wc)
+            if strict and suppression.get("failed"):
+                raise ValueError("Échec du retrait des anciennes images.")
             frappe.logger().info(
                 f"Deleted {len(unused_on_wc)} WP media not referenced by ERPNext (custom_wp_id)"
             )
         except Exception:
+            if strict:
+                raise
             frappe.log_error("WP Media delete failed", frappe.get_traceback())
             suivi.avertir("%d ancienne(s) image(s) n’ont pas pu être supprimée(s) du site." % len(unused_on_wc))
 
@@ -431,6 +452,8 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict) -> list
             images_payload.append({"id": int(media_id), "position": pos})
 
         except Exception as e:
+            if strict:
+                raise
             error_msg = f"Image sync failed for File={f.get('name')} url={url_abs}: {e}"
             frappe.log_error("WP Media upload/attach failed", f"{error_msg}\n\n{frappe.get_traceback()}")
             suivi.avertir("Une image n’a pas pu être envoyée au site (%s)." % (f.get("file_name") or f.get("name")))
@@ -454,6 +477,8 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict) -> list
                 payload = {k: v for k, v in payload.items() if v is not None}
 
                 response = wc_api.put(link_site, payload)
+                if strict:
+                    response.raise_for_status()
                 _ = response.json() if hasattr(response, "json") else response
 
                 frappe.logger().info(
@@ -462,10 +487,14 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict) -> list
                 )
             else:
                 response = wc_api.put(link_site, {"images": images_payload})
+                if strict:
+                    response.raise_for_status()
                 _ = response.json() if hasattr(response, "json") else response
                 frappe.logger().info(f"✅ Updated WC product {wc_product_id} with {len(images_payload)} images")
 
         except Exception:
+            if strict:
+                raise
             frappe.log_error("WC API product/variation image update failed", frappe.get_traceback())
             suivi.avertir("Les images n’ont pas pu être rattachées au produit sur le site.")
         else:
@@ -605,8 +634,10 @@ class SynchroniseItem(SynchroniseWooCommerce):
 		servers: List[WooCommerceServer | _dict] = None,
 		item: Optional[ERPNextItemToSync] = None,
 		woocommerce_product: Optional[WooCommerceProduct] = None,
+		*, strict: bool = False,
 	) -> None:
 		super().__init__(servers)
+		self.strict = strict  # séparation manuelle : toute erreur interrompt le lot
 		self.item = item
 		self.woocommerce_product = woocommerce_product
 		self.settings = frappe.get_cached_doc("WooCommerce Integration Settings")
@@ -665,6 +696,11 @@ class SynchroniseItem(SynchroniseWooCommerce):
 					f"No WooCommerce Product found with ID {self.item.item_woocommerce_server.woocommerce_id} on {self.item.item_woocommerce_server.woocommerce_server}"
 				)
 			self.woocommerce_product = wc_products[0]
+			if self.strict and (
+				str(self.woocommerce_product.woocommerce_id) != str(self.item.item_woocommerce_server.woocommerce_id)
+				or self.woocommerce_product.woocommerce_server != self.item.item_woocommerce_server.woocommerce_server
+			):
+				raise ValueError("Produit WooCommerce inattendu.")
 
 		if self.woocommerce_product and not self.item:
 			self.get_erpnext_item()
@@ -739,14 +775,22 @@ class SynchroniseItem(SynchroniseWooCommerce):
 			self.item.item.reload()
 
 		item_group_sync=frappe.db.get_value("Item Group", {"name": self.item.item.item_group}, "custom_enable_sync")
+		if self.strict and (not frappe.utils.cint(item_group_sync) or not self.item.item.custom_sync_avec_woocommerce):
+			# La branche normale de désynchronisation supprimerait le produit partagé.
+			raise ValueError("Synchronisation de l’article ou du groupe désactivée.")
 		if not frappe.utils.cint(item_group_sync):
 			self.item.item.custom_sync_avec_woocommerce=0
 			self.item.item.save()
 		if self.item and self.item.item.custom_sync_avec_woocommerce:
 			
 			if frappe.utils.cint(self.item.item.custom_generate_seo) == 1:
-				generate_website_contenant(item_name=self.item.item.item_code)
+				contenu = generate_website_contenant(item_name=self.item.item.item_code)
 				self.item.item.reload()
+				if self.strict and (
+					not contenu.get("ok") or self.item.item.custom_generate_seo
+					or contenu.get("images", {}).get("failed_count")
+				):
+					raise ValueError("Génération du contenu incomplète.")
 
 			suivi.etape("fiche")
 			if self.item and not self.woocommerce_product:
@@ -766,7 +810,10 @@ class SynchroniseItem(SynchroniseWooCommerce):
 
 			suivi.etape("finitions")
 			# Sync item discount
-			sync_price=sync_single_item_discount(item_code=self.item.item.item_code)
+			sync_price = sync_single_item_discount(
+				item_code=self.item.item.item_code,
+				woocommerce_server=self.woocommerce_product.woocommerce_server if self.strict else None,
+			)
 			# Sync item Brand and Unit of Measure
 			
 			payload = {
@@ -848,10 +895,15 @@ class SynchroniseItem(SynchroniseWooCommerce):
 					print("Updating WC product with payload:", payload)
 					if not payload["brands"]:
 						payload["brands"] = [{}]
-					response = wc_server.put(f"products/{wc_id}", payload).json()
+					reponse = wc_server.put(f"products/{wc_id}", payload)
+					if self.strict:
+						reponse.raise_for_status()
+					response = reponse.json()
 					print(response.keys())
 					print(response.get("brands"))
 			except Exception as e:
+				if self.strict:
+					raise
 				frappe.log_error("WooCommerce Product Update Brand attribute Error", frappe.get_traceback())
 				suivi.avertir("Marque, catégories ou étiquettes non mises à jour sur le site : " + (str(e).splitlines() or ["erreur"])[0][:200])
 				return {
@@ -938,7 +990,7 @@ class SynchroniseItem(SynchroniseWooCommerce):
 		
 		wc_server=self.get_wc_api(self.woocommerce_product.woocommerce_server)
 		suivi.etape("images_site")
-		_upload_item_images_to_wp_and_attach(wc_server,item.item, wc_product)
+		_upload_item_images_to_wp_and_attach(wc_server, item.item, wc_product, strict=self.strict)
 		self.set_sync_hash()
 
 	def create_woocommerce_product(self, item: ERPNextItemToSync) -> None:
@@ -979,9 +1031,17 @@ class SynchroniseItem(SynchroniseWooCommerce):
 
 			if item.item.variant_of:
 				# Check if parent exists
-				parent_item = frappe.get_doc("Item", item.item.variant_of)
-				parent_item, parent_wc_product = run_item_sync(item_code=parent_item.item_code)
-				wc_product.parent_id = parent_wc_product.woocommerce_id
+				if self.strict:
+					# Ne pas synchroniser un autre article que ceux de la paire.
+					from woocommerce_fusion.tasks.produit_desactive import _id_produit_parent
+
+					wc_product.parent_id = _id_produit_parent(item.item.variant_of, item.item_woocommerce_server.woocommerce_server)
+					if not wc_product.parent_id:
+						raise ValueError("Produit parent introuvable.")
+				else:
+					parent_item = frappe.get_doc("Item", item.item.variant_of)
+					parent_item, parent_wc_product = run_item_sync(item_code=parent_item.item_code)
+					wc_product.parent_id = parent_wc_product.woocommerce_id
 				wc_product.type = "variation"
 
 				# Handle attributes
@@ -1004,22 +1064,28 @@ class SynchroniseItem(SynchroniseWooCommerce):
 
 			wc_product.insert()
 			self.woocommerce_product = wc_product
-			print("Uploading Item images to WP...")
-			
-			# NEW: upload Item images to WP & attach to this new Woo product
-			
+			if self.strict:
+				# Le POST ne peut pas être annulé. Garder l’ID même si la suite
+				# échoue, et refuser un ID déjà pris avant de toucher aux médias.
+				self._lier_produit_cree(item, wc_product)
+				frappe.db.commit()
+
 			wc_server=self.get_wc_api(self.woocommerce_product.woocommerce_server)
 			suivi.etape("images_site")
-			_upload_item_images_to_wp_and_attach(wc_server,item.item, wc_product)
+			_upload_item_images_to_wp_and_attach(wc_server, item.item, wc_product, strict=self.strict)
 
-
-			# Reload ERPNext Item
-			item.item.reload()
-			item.item_woocommerce_server.woocommerce_id = wc_product.woocommerce_id
-			item.item.flags.created_by_sync = True
-			item.item.save()
-
+			if not self.strict:
+				self._lier_produit_cree(item, wc_product)
 			self.set_sync_hash()
+
+	def _lier_produit_cree(self, item, wc_product):
+		item.item.reload()
+		lien = item.item_woocommerce_server
+		if self.strict and (lien.woocommerce_id or lien.woocommerce_server != wc_product.woocommerce_server):
+			raise ValueError("Le lien de la copie a changé.")
+		lien.woocommerce_id = wc_product.woocommerce_id
+		item.item.flags.created_by_sync = True
+		item.item.save()
 
 	def create_item(self, wc_product: WooCommerceProduct) -> None:
 		"""
@@ -1227,6 +1293,9 @@ class SynchroniseItem(SynchroniseWooCommerce):
 						wc_product_with_deserialised_fields
 					)
 
+		if self.strict and woocommerce_product.sku != item.item.item_code:
+			woocommerce_product.sku = item.item.item_code
+			wc_product_dirty = True
 		return wc_product_dirty, woocommerce_product
 
 	def set_sync_hash(self):
