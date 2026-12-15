@@ -378,10 +378,12 @@ class TestRangementDesImages(unittest.TestCase):
 
 	def test_la_synchronisation_suit_l_ordre_et_ecarte_les_images_hors_site(self):
 		import inspect
-		from woocommerce_fusion.tasks import sync_items
+		from woocommerce_fusion.tasks import photos_site, sync_items
 		source = inspect.getsource(sync_items._upload_item_images_to_wp_and_attach)
 		self.assertIn("ranges = ranger(rows)", source)
-		self.assertIn('if int(f.get("custom_hors_site") or 0) == 1:\n            continue', source)
+		fiche = {"file_url": "/files/photo.jpg", "custom_treated_ai": 1}
+		self.assertTrue(photos_site.photo_prete(fiche))
+		self.assertFalse(photos_site.photo_prete(dict(fiche, custom_hors_site=1)))
 
 	def test_une_retouche_garde_le_rang_de_l_image_qu_elle_remplace(self):
 		import inspect

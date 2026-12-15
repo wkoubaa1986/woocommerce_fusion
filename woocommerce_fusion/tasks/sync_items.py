@@ -28,6 +28,7 @@ from woocommerce_fusion.woocommerce.woocommerce_api import (
 )
 # add to your imports
 from woocommerce_fusion.integrations import wp_media
+from woocommerce_fusion.tasks import photos_site
 from woocommerce_fusion.tasks import suivi_synchro as suivi
 from woocommerce_fusion.integrations.content_enrichment import generate_website_contenant, classify_item_group, retouch_item_images, classify_item_collections, treat_left_item_images
 from woocommerce_fusion.integrations.item_images_treatment import dedupe_item_images, _is_image_url as _is_image_url_shared
@@ -132,7 +133,27 @@ def _safe_json_list(value, *, default=None):
     return parsed if isinstance(parsed, list) else list(default)
 
 
+@frappe.whitelist(methods=["GET"])
+def audit_photos_site(debut: int | str = 0, limite: int | str = 20) -> dict:
+    """Audit en lecture seule. Reprendre à la valeur de « suite » si elle n’est pas nulle."""
+    frappe.only_for("System Manager")
+    return photos_site.auditer(debut, limite)
 
+
+def _wp_media_exists(media_id: int) -> bool:
+    """Seule une absence confirmée autorise un nouvel envoi de la photo."""
+    try:
+        statut = wp_media.media_status(media_id)
+    except Exception as exc:
+        motif = type(exc).__name__
+    else:
+        if statut == 200:
+            return True
+        if statut in wp_media.MEDIA_ABSENT:
+            return False
+        motif = f"HTTP {statut}"
+    frappe.logger().warning("Média WordPress %s non vérifié (%s), identifiant conservé.", media_id, motif)
+    return True
 
 
 def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict, *, strict=False) -> list[dict]:
@@ -203,25 +224,6 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict, *, stri
                 return
         except Exception:
             frappe.log_error("WP Media update (title/alt) failed", frappe.get_traceback())
-
-    def _wp_media_exists(media_id: int) -> bool:
-        try:
-            if hasattr(wp_media, "get_media"):
-                _ = wp_media.get_media(media_id)  # type: ignore
-                return True
-            if hasattr(wp_media, "request"):
-                r = wp_media.request("GET", f"/wp/v2/media/{media_id}")  # type: ignore
-                if isinstance(r, dict):
-                    return True
-                if hasattr(r, "status_code"):
-                    return int(r.status_code) < 400
-                return True
-        except Exception:
-            tb = frappe.get_traceback().lower()
-            if "404" in tb or "not found" in tb:
-                return False
-            return True
-        return True
 
     # ✅ ADJUST 1: flag variation early (used later for payload + deletion logic)
     is_variation = bool(getattr(item, "variant_of", None))
@@ -349,18 +351,7 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict, *, stri
     if not file_rows and getattr(item, "item_code", None) and item.item_code != item.name:
         file_rows = _get_files(item.item_code)
 
-    treated_files = []
-    for f in file_rows:
-        url = (f.get("file_url") or "").strip()
-        if not url:
-            continue
-        if int(f.get("custom_treated_ai") or 0) != 1:
-            continue
-        if not _is_image_url(url, f.get("file_name")):
-            continue
-        if int(f.get("custom_hors_site") or 0) == 1:
-            continue            # « ne pas envoyer sur le site » : elle reste dans ERPNext, et quitte le produit du site
-        treated_files.append(f)
+    treated_files = [f for f in file_rows if photos_site.photo_prete(f)]
 
     # (une fiche Fichier en double d'une image déjà traitée — même adresse — n'est pas « en attente »)
     adresses_traitees = {(f.get("file_url") or "").strip() for f in treated_files}
@@ -429,13 +420,13 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict, *, stri
             if f.get("custom_wp_id"):
                 try:
                     candidate = int(f["custom_wp_id"])
+                except (TypeError, ValueError):
+                    pass  # Valeur inutilisable, comme en l’absence d’identifiant.
+                else:
                     if _wp_media_exists(candidate):
                         media_id = candidate
                     else:
                         frappe.db.set_value("File", f["name"], "custom_wp_id", None)
-                        media_id = None
-                except Exception:
-                    media_id = None
 
             if media_id is None:
                 m = wp_media.upload_media_from_url(

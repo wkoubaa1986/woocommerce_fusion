@@ -7,6 +7,28 @@ WooCommerce connector for ERPNext v15
 
 This app allows you to synchronise your ERPNext site with **multiple** WooCommerce websites
 
+### Aqua World · 3.11.10
+
+La synchronisation vérifie chaque identifiant de média existant auprès de WordPress. Sur une réponse
+404 ou 410, elle efface l’identifiant du fichier, renvoie la photo et rattache le nouveau média au produit.
+Sur une réponse 200, elle réutilise le média. Si la vérification échoue pour une autre raison, elle conserve
+l’identifiant et inscrit un avertissement dans le journal pour éviter un double envoi.
+
+La fonction `woocommerce_fusion.tasks.sync_items.audit_photos_site()` est réservée au rôle **System Manager**.
+Elle effectue uniquement des lectures (GET) sur les sites configurés, sans écrire en base ni lancer de
+synchronisation. Elle examine les liens actifs des articles et groupes synchronisés. Une photo prête est
+une image traitée dont l’envoi sur le site est autorisé.
+
+- `medias_absents` indique l’article, le fichier et le média WordPress dont l’absence est confirmée.
+- `produits_sans_image` signale les produits et variantes sans image malgré une photo prête dans ERPNext,
+  même si cette photo n’a pas encore d’identifiant WordPress.
+- `inverifiables` distingue les erreurs de lecture des absences confirmées.
+
+Un lot examine jusqu’à 20 couples lien et fichier (`limite` de 1 à 20), avec au plus 40 requêtes
+espacées de 250 ms. Après 40 secondes, il termine la ligne en cours. Si `suite` contient un nombre,
+le passer comme `debut` à l’appel suivant, jusqu’à obtenir `null`. Un produit dont les photos couvrent
+deux lots peut apparaître dans les deux bilans. Regrouper alors par article, serveur et produit.
+
 ### Aqua World · 3.11.9
 
 Dans le Desk, les deux commandes **Dupliquer** d’un article transmettent la référence de départ

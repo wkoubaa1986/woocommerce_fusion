@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import posixpath
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit, quote
@@ -21,6 +22,8 @@ from frappe import _
 import mimetypes
 
 TIMEOUT = 40  # seconds
+READ_TIMEOUT = 5  # seconds, for status checks and the read-only photo audit
+MEDIA_ABSENT = (404, 410)
 MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50 MB hard cap
 
 
@@ -48,8 +51,9 @@ def _get_wp_config() -> WPConfig:
             app_pw   = (s.get("wordpress_application_password") or "").strip() or None
             if s.get("verify_ssl_certificates") is not None:
                 verify_ssl = bool(s.get("verify_ssl_certificates"))
-    except Exception:
-        frappe.log_error("WooCommerce Fusion: failed to read WP config", frappe.get_traceback())
+    except Exception as exc:
+        # L’audit ne doit pas créer de fiche Error Log, même en cas d’échec.
+        frappe.logger().error("Lecture de la configuration WordPress impossible (%s)", type(exc).__name__)
 
     if not (base_url and username and app_pw):
         frappe.throw(
@@ -70,6 +74,19 @@ def _new_wp_session(cfg: WPConfig) -> requests.Session:
         )
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
     return sess
+
+
+def media_status(media_id: int) -> int:
+    """Statut du média sur le WordPress utilisé pour l’envoi, sans suivre de redirection."""
+    cfg = _get_wp_config()
+    with closing(_new_wp_session(cfg)) as session:
+        response = session.get(
+            f"{cfg.base_url}/wp-json/wp/v2/media/{int(media_id)}",
+            params={"_fields": "id"},
+            timeout=READ_TIMEOUT,
+            allow_redirects=False,
+        )
+        return response.status_code
 
 
 # -------------------------------
