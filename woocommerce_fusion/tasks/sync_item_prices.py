@@ -22,7 +22,7 @@ def update_item_price_for_woocommerce_item_from_hook(doc, method):
 	# Relire le tarif public en vigueur après validation. Un tarif nominatif, futur ou
 	# expiré ne doit jamais remplacer celui du serveur, ni appeler les autres listes.
 	frappe.enqueue(
-		"woocommerce_fusion.tasks.sync_item_prices.run_item_price_sync",
+		_synchroniser_prix,
 		enqueue_after_commit=True,
 		item_code=doc.item_code,
 		price_list=doc.price_list,
@@ -33,8 +33,9 @@ def update_item_price_for_woocommerce_item_from_hook(doc, method):
 
 @frappe.whitelist()
 def run_item_price_sync_in_background():
+	frappe.only_for("System Manager")
 	# La passe complète sur les liens et leurs variantes peut dépasser une heure.
-	frappe.enqueue(run_item_price_sync, queue="long", timeout=7200)
+	frappe.enqueue(_synchroniser_prix, queue="long", timeout=7200)
 
 
 @frappe.whitelist()
@@ -43,6 +44,12 @@ def run_item_price_sync(
 	price_list: Optional[str] = None,
 ):
 	# item_price_doc est conservé pour compatibilité d'appel mais ignoré (voir hook).
+	frappe.only_for("System Manager")
+	return _synchroniser_prix(item_code, price_list)
+
+
+def _synchroniser_prix(item_code=None, price_list=None):
+	"""Traitement interne, aussi lancé par le hook sous l'identité de l'auteur du tarif."""
 	SynchroniseItemPrice(item_code=item_code, price_list=price_list).run()
 	return True
 
@@ -59,32 +66,46 @@ def preparer_prix(serveur, item_code=None):
 	]
 
 
+def _alerter_une_fois(article, cle, titre, message, *, nom_lien=None):
+	"""Mémoriser sous verrou sur le lien concerné, ou le premier lien pour un coût commun."""
+	if not frappe.db.has_column(LIEN, ALERTES):
+		return
+	filtres = {"parenttype": "Item", "parentfield": "woocommerce_servers", "parent": article}
+	if nom_lien:
+		filtres["name"] = nom_lien
+	lien = frappe.db.get_value(
+		LIEN, filtres, ["name", ALERTES], order_by="name asc", as_dict=True, for_update=True,
+	)
+	if lien:
+		empreinte = sha256(f"{article}|{cle}".encode()).hexdigest()
+		connues = (lien.get(ALERTES) or "").splitlines()
+		if empreinte not in connues:
+			frappe.log_error(titre[:130], message, reference_doctype="Item", reference_name=article)
+			frappe.db.set_value(LIEN, lien.name, ALERTES, "\n".join([*connues, empreinte]), update_modified=False)
+	# Libérer aussi le verrou si une passe concurrente a déjà émis l'alerte.
+	frappe.db.commit()
+
+
+def signaler_lien(article, lien, serveur):
+	_alerter_une_fois(
+		article, f"lien|{lien}", f"WooCommerce · lien incomplet · {article}",
+		f"Vérifier le lien de {article} sur {serveur} et celui de son éventuel modèle. "
+		"Synchronisation impossible sans identifiant valide.", nom_lien=lien,
+	)
+
+
 def signaler_cout(article, decision):
-	"""Une alerte par niveau de coût, même si deux jobs ou deux serveurs voient le même article."""
+	"""Une alerte par plancher arrondi, même si le coût moyen varie entre deux mouvements."""
 	if not decision["bloque_garde_fou"]:
 		return
-	# Même premier lien pour tous les serveurs. Relire sous verrou pour ne pas
-	# doubler une alerte si la passe de nuit croise le hook du prix.
-	lien = frappe.db.get_value(
-		LIEN, {"parenttype": "Item", "parentfield": "woocommerce_servers", "parent": article},
-		["name", ALERTES], order_by="name asc", as_dict=True, for_update=True,
-	)
-	if not lien:
-		return
 	cout = decision["cout_ht"]
-	empreinte = sha256(f"{article}|{cout:.6f}".encode()).hexdigest()
-	connues = (lien.get(ALERTES) or "").splitlines()
-	if empreinte in connues:
-		return
 	base, plancher = decision["prix_liste"], decision["prix_commande"]
-	frappe.log_error(
-		f"WooCommerce · prix bloqué, coût à vérifier · {article}"[:130],
+	_alerter_une_fois(
+		article, f"plancher|{plancher:.3f}", f"WooCommerce · relèvement bloqué, coût à vérifier · {article}",
 		f"Article {article}. Coût HT {cout:.3f} DT. Vente standard {base:.3f} DT. "
 		f"Plancher {plancher:.3f} DT (+{(plancher / base - 1) * 100:.1f} %). "
-		"Le relèvement dépasse 30 %. Aucun relèvement envoyé. Vérifier la valorisation de cet article.",
-		reference_doctype="Item", reference_name=article,
+		"Le relèvement dépasse 30 %. Le tarif de liste reste applicable. Vérifier la valorisation de cet article.",
 	)
-	frappe.db.set_value(LIEN, lien.name, ALERTES, "\n".join([*connues, empreinte]), update_modified=False)
 
 
 class SynchroniseItemPrice(SynchroniseWooCommerce):
@@ -104,9 +125,12 @@ class SynchroniseItemPrice(SynchroniseWooCommerce):
 			self.sync_items_with_woocommerce_products()
 			if self.item_code and self.item_price_list:
 				# Un nouveau tarif peut invalider une promotion ou un palier avant la passe de nuit.
-				from woocommerce_fusion.tasks.sync_item_discount import SynchroniseItemDiscount
+				self._synchroniser_remises(self.item_code)
 
-				SynchroniseItemDiscount(servers=[server], item_code=self.item_code).run()
+	def _synchroniser_remises(self, code):
+		from woocommerce_fusion.tasks.sync_item_discount import SynchroniseItemDiscount
+
+		SynchroniseItemDiscount(servers=[self.wc_server], item_code=code).run()
 
 	def get_erpnext_item_prices(self):
 		self.item_price_list = preparer_prix(self.wc_server, self.item_code)
@@ -116,7 +140,7 @@ class SynchroniseItemPrice(SynchroniseWooCommerce):
 		wc_api = None
 		for ligne in self.item_price_list:
 			if ligne.bloque_garde_fou:
-				continue
+				signaler_cout(ligne.item_code, ligne)
 			try:
 				endpoint = self._endpoint_produit(ligne)
 				if not endpoint:
@@ -137,25 +161,19 @@ class SynchroniseItemPrice(SynchroniseWooCommerce):
 					reponse_put = wc_api.put(endpoint, data={"regular_price": str(prix_erp)})
 					if reponse_put.status_code != 200:
 						raise ValueError(f"PUT {endpoint} -> {reponse_put.status_code}")
+					if not self.item_code and ligne.releve:
+						# À 01 h 45, retirer les anciennes offres sans attendre la passe de 03 h 15.
+						self._synchroniser_remises(ligne.item_code)
 			except Exception:
 				frappe.log_error(
 					f"WooCommerce Price Sync Error: {ligne.item_code}"[:100], frappe.get_traceback()
 				)
 			sleep(max(0, flt(self.wc_server.price_list_delay_per_item)))
 
-		# Ne pas conserver les verrous des alertes pendant les appels HTTP de la passe complète.
-		for ligne in self.item_price_list:
-			if ligne.bloque_garde_fou:
-				signaler_cout(ligne.item_code, ligne)
-
 	def _endpoint_produit(self, item_price):
 		if not item_price.variant_of:
 			return f"products/{item_price.woocommerce_id}"
 		if not item_price.id_modele:
-			frappe.log_error(
-				f"WooCommerce Price Sync Error: {item_price.item_code}"[:100],
-				f"Variante {item_price.item_code} sans lien actif pour le modèle {item_price.variant_of} "
-				f"sur {item_price.woocommerce_server}. Prix non synchronisé.",
-			)
+			signaler_lien(item_price.item_code, item_price.lien, item_price.woocommerce_server)
 			return None
 		return f"products/{item_price.id_modele}/variations/{item_price.woocommerce_id}"

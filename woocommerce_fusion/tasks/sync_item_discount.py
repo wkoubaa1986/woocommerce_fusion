@@ -10,6 +10,7 @@ from frappe.utils import cint, flt, getdate
 
 from customization_app import marge_minimale as marge, tarifs_affichage as tarifs
 from woocommerce_fusion.tasks.sync import SynchroniseWooCommerce
+from woocommerce_fusion.tasks.sync_item_prices import signaler_lien
 from woocommerce_fusion.tasks.utils import APIWithRequestLogging
 
 LIEN = "Item WooCommerce Server"
@@ -20,21 +21,36 @@ def update_item_discount_for_woocommerce_from_hook(doc, method=None):
     if (frappe.flags.in_test or frappe.flags.in_install or frappe.flags.in_migrate
             or frappe.flags.in_import or doc.doctype != "Pricing Rule"):
         return
+    # Les lignes enfants vont disparaître. Garder les seuls liens concernés (familles
+    # comprises), puis recalculer leurs offres après commit, sans relire la règle.
+    suppression = method == "on_trash"
+    liens = None
+    if suppression:
+        liens = [a.lien for a in _articles_site(None, pricing_rule_name=doc.name)]
+        if not liens:
+            return
     frappe.enqueue(
-        "woocommerce_fusion.tasks.sync_item_discount.run_item_discount_sync",
-        enqueue_after_commit=True, queue="long", timeout=7200, pricing_rule_name=doc.name,
+        _synchroniser_remises, enqueue_after_commit=True, queue="long", timeout=7200,
+        pricing_rule_name=None if suppression else doc.name, liens=liens,
+        job_id=f"wc_remises::{doc.name}::{'suppression' if suppression else 'maj'}", deduplicate=True,
     )
 
 
 @frappe.whitelist()
 def run_item_discount_sync_in_background():
-    frappe.enqueue(run_item_discount_sync, queue="long", timeout=7200,
+    frappe.only_for("System Manager")
+    frappe.enqueue(_synchroniser_remises, queue="long", timeout=7200,
                    job_id="wc_remises_nuit", deduplicate=True)
 
 
 @frappe.whitelist()
 def run_item_discount_sync(pricing_rule_name=None):
-    SynchroniseItemDiscount(pricing_rule_name=pricing_rule_name).run()
+    frappe.only_for("System Manager")
+    return _synchroniser_remises(pricing_rule_name)
+
+
+def _synchroniser_remises(pricing_rule_name=None, liens=None):
+    SynchroniseItemDiscount(pricing_rule_name=pricing_rule_name).run(liens=liens)
     return True
 
 
@@ -78,9 +94,8 @@ def _actif(serveur):
     return bool(serveur.enable_sync and serveur.price_list and (option is None or cint(option)))
 
 
-def _articles_site(serveur, item_code=None, pricing_rule_name=None, *, apercu=False):
-    # La recette en lecture seule fonctionne aussi sur une copie antérieure à la migration.
-    colonne = "NULL" if apercu and not frappe.db.has_column(LIEN, EMPREINTE) else "l." + EMPREINTE
+def _articles_site(serveur, item_code=None, pricing_rule_name=None):
+    colonne = "l." + EMPREINTE if frappe.db.has_column(LIEN, EMPREINTE) else "NULL"
     return frappe.db.sql(f"""
         SELECT l.name AS lien, i.name AS item_code, i.item_group, i.variant_of,
                l.woocommerce_id, modele.woocommerce_id AS id_modele, {colonne} AS empreinte
@@ -90,7 +105,8 @@ def _articles_site(serveur, item_code=None, pricing_rule_name=None, *, apercu=Fa
           ON modele.parent=i.variant_of AND modele.parenttype='Item' AND modele.parentfield='woocommerce_servers'
           AND modele.woocommerce_server=l.woocommerce_server AND modele.enabled=1
         WHERE l.parenttype='Item' AND l.parentfield='woocommerce_servers'
-          AND l.woocommerce_server=%(serveur)s AND l.enabled=1 AND IFNULL(l.woocommerce_id,'')!=''
+          AND (%(serveur)s IS NULL OR l.woocommerce_server=%(serveur)s)
+          AND l.enabled=1 AND IFNULL(l.woocommerce_id,'')!=''
           AND i.disabled=0 AND i.custom_sync_avec_woocommerce=1 AND i.has_variants=0
           AND (%(article)s IS NULL OR i.name=%(article)s OR i.variant_of=%(article)s)
           AND (%(regle)s IS NULL OR EXISTS (
@@ -103,14 +119,18 @@ def _articles_site(serveur, item_code=None, pricing_rule_name=None, *, apercu=Fa
               WHERE g.parent=%(regle)s AND enfant.lft BETWEEN parent.lft AND parent.rgt
           ))
         ORDER BY i.name
-    """, {"serveur": serveur.name, "article": item_code, "regle": pricing_rule_name}, as_dict=True)
+    """, {"serveur": serveur.name if serveur is not None else None,
+          "article": item_code, "regle": pricing_rule_name}, as_dict=True)
 
 
-def preparer_remises(serveur, item_code=None, pricing_rule_name=None, *, apercu=True):
+def preparer_remises(serveur, item_code=None, pricing_rule_name=None, *, apercu=True, liens=None):
     """Lecture seule. Sert aussi à la recette sans initialiser de client HTTP."""
     if not _actif(serveur):
         return []
-    articles = _articles_site(serveur, item_code, pricing_rule_name, apercu=apercu)
+    articles = _articles_site(serveur, item_code, pricing_rule_name)
+    if liens is not None:
+        selection = set(liens)
+        articles = [a for a in articles if a.lien in selection]
     if not articles:
         return []
     liste = serveur.price_list
@@ -126,7 +146,7 @@ def preparer_remises(serveur, item_code=None, pricing_rule_name=None, *, apercu=
             continue
         identifiant = cint(a.woocommerce_id)
         if not identifiant or (a.variant_of and not cint(a.id_modele)):
-            resultat.append(dict(item_code=code, statut="lien_incomplet"))
+            resultat.append(dict(item_code=code, lien=a.lien, statut="lien_incomplet"))
             continue
         endpoint = (f"products/{cint(a.id_modele)}/variations/{identifiant}" if a.variant_of
                     else f"products/{identifiant}")
@@ -143,14 +163,15 @@ class SynchroniseItemDiscount(SynchroniseWooCommerce):
         self.pricing_rule_name = pricing_rule_name
         self.item_code = item_code
 
-    def run(self):
+    def run(self, *, liens=None):
         resultats = []
         for serveur in self.servers:
-            plan = preparer_remises(serveur, self.item_code, self.pricing_rule_name, apercu=False)
+            plan = preparer_remises(serveur, self.item_code, self.pricing_rule_name, apercu=False, liens=liens)
+            avec_empreinte = frappe.db.has_column(LIEN, EMPREINTE)
             api = None
             for ligne in plan:
                 if ligne["statut"] == "lien_incomplet":
-                    frappe.log_error("WooCommerce : lien de remise incomplet", ligne["item_code"])
+                    signaler_lien(ligne["item_code"], ligne["lien"], serveur.name)
                 if ligne["statut"] != "a_envoyer":
                     continue
                 try:
@@ -159,12 +180,16 @@ class SynchroniseItemDiscount(SynchroniseWooCommerce):
                     rep = api.put(ligne["endpoint"], ligne["payload"])
                     if rep.status_code != 200 or str(rep.json().get("id")) != ligne["endpoint"].split("/")[-1]:
                         raise ValueError(f"Réponse WooCommerce non confirmée (HTTP {rep.status_code})")
-                    frappe.db.set_value(LIEN, ligne["lien"], EMPREINTE, ligne["empreinte"], update_modified=False)
-                    ligne["statut"] = "envoye"
                 except Exception:
                     # L'ancienne empreinte reste intacte, le prochain passage réessaiera.
                     ligne["statut"] = "erreur"
                     frappe.log_error("WooCommerce : remise non envoyée", ligne["item_code"] + "\n" + frappe.get_traceback())
+                else:
+                    if avec_empreinte:
+                        frappe.db.set_value(LIEN, ligne["lien"], EMPREINTE, ligne["empreinte"], update_modified=False)
+                        # Ne pas perdre les PUT déjà confirmés si la passe est interrompue.
+                        frappe.db.commit()
+                    ligne["statut"] = "envoye"
                 delai = serveur.get("discount_sync_delay")
                 sleep(0.5 if delai is None else max(0, flt(delai)))
             resultats.extend(plan)
@@ -182,6 +207,11 @@ class SynchroniseItemDiscount(SynchroniseWooCommerce):
 
 @frappe.whitelist()
 def sync_single_item_discount(pricing_rule_name=None, woocommerce_server=None, item_code=None):
+    frappe.only_for("System Manager")
+    return _sync_single_item_discount(pricing_rule_name, woocommerce_server, item_code)
+
+
+def _sync_single_item_discount(pricing_rule_name=None, woocommerce_server=None, item_code=None):
     if not woocommerce_server:
         serveurs = frappe.get_all("WooCommerce Server", filters={"enable_sync": 1}, limit=1)
         if not serveurs:
@@ -256,6 +286,7 @@ def get_pricing_rules_for_price_list(woocommerce_server: str):
 @frappe.whitelist()
 def sync_discounts_for_price_list(woocommerce_server: str):
     """Sync all discounts for the server's configured price list"""
+    frappe.only_for("System Manager")
     server_doc = frappe.get_doc("WooCommerce Server", woocommerce_server)
 
     if not _actif(server_doc):

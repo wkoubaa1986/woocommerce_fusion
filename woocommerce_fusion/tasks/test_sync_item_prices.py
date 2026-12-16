@@ -27,7 +27,7 @@ class TestPrixSite(unittest.TestCase):
 		self.f.db.set_value.side_effect = memoriser
 		self.serveur = frappe._dict(name="site", price_list="Vente standard", enable_sync=1,
 		                           enable_price_list_sync=1, price_list_delay_per_item=0)
-		self.article = frappe._dict(item_code="P-P-400-L", woocommerce_id="20", woocommerce_server="site")
+		self.article = frappe._dict(item_code="P-P-400-L", woocommerce_id="20", woocommerce_server="site", lien="lien")
 		self.articles = self.enterContext(patch.object(P.tarifs, "articles_site", return_value=[self.article]))
 		self.prix = {"P-P-400-L": 375.0}
 		self.lire = self.enterContext(patch.object(P.tarifs, "prix", return_value=self.prix))
@@ -40,10 +40,10 @@ class TestPrixSite(unittest.TestCase):
 		self.api.get.return_value = Mock(status_code=200)
 		self.api.get.return_value.json.return_value = {"id": 20, "regular_price": "375"}
 		self.api.put.return_value.status_code = 200
+		self.remises = self.enterContext(patch("woocommerce_fusion.tasks.sync_item_discount.SynchroniseItemDiscount"))
 		self.sync = P.SynchroniseItemPrice([self.serveur])
 
 	def tearDown(self):
-		self.f.db.commit.assert_not_called()
 		self.f.get_doc.assert_not_called()
 
 	def test_apercu_sur_la_seule_liste_du_serveur(self):
@@ -52,11 +52,14 @@ class TestPrixSite(unittest.TestCase):
 		self.lire.assert_called_once_with({"P-P-400-L"}, "Vente standard")
 		self.client.assert_not_called()
 		self.f.db.set_value.assert_not_called()
+		self.f.db.commit.assert_not_called()
 		self.f.log_error.assert_not_called()
 
 	def test_passe_de_nuit_retour_liste_et_prix_inchange(self):
 		self.sync.run()
 		self.api.put.assert_called_once_with("products/20", data={"regular_price": "441.0"})
+		self.remises.assert_called_once_with(servers=[self.serveur], item_code=self.article.item_code)
+		self.remises.return_value.run.assert_called_once()
 		self.api.get.return_value.json.return_value["regular_price"] = "441"
 		self.sync.run()
 		self.api.put.assert_called_once()
@@ -66,6 +69,13 @@ class TestPrixSite(unittest.TestCase):
 		self.api.put.assert_called_with("products/20", data={"regular_price": "375.0"})
 		self.assertEqual(self.prix["P-P-400-L"], 375)
 		self.f.db.set_value.assert_not_called()
+		self.remises.return_value.run.assert_called_once()
+
+	def test_echec_du_put_ne_declenche_pas_les_remises_de_nuit(self):
+		self.api.put.return_value.status_code = 500
+		self.sync.run()
+		self.f.log_error.assert_called_once()
+		self.remises.assert_not_called()
 
 	def test_variante_tarif_herite_ou_propre_cout_et_tva_de_la_variante(self):
 		self.article.update(variant_of="Modele", id_modele="55")
@@ -78,19 +88,33 @@ class TestPrixSite(unittest.TestCase):
 		self.sync.run()
 		self.api.put.assert_called_with("products/55/variations/20", data={"regular_price": "445.0"})
 
-	def test_cout_suspect_une_alerte_par_niveau_aucun_envoi(self):
-		for cout, nombre in [(400, 1), (400, 1), (450, 2), (400, 2)]:
+	def test_cout_suspect_une_alerte_par_plancher_et_tarif_non_gele(self):
+		self.prix["P-P-400-L"] = 380.0
+		for i, (cout, nombre) in enumerate([(400, 1), (400.001, 1), (450, 2), (400, 2)], 1):
 			self.calcul.couts["P-P-400-L"] = cout
 			self.sync.run()
 			self.assertEqual(self.f.log_error.call_count, nombre)
 			self.assertEqual(self.f.db.set_value.call_count, nombre)
+			self.assertEqual(self.f.db.commit.call_count, i)  # verrou libéré même sur un doublon
+			self.api.get.return_value.json.return_value["regular_price"] = "380"
 		self.assertTrue(self.f.db.get_value.call_args.kwargs["for_update"])
 		titre, description = self.f.log_error.call_args.args
 		self.assertIn("P-P-400-L", titre)
 		self.assertIn("bloqué", titre)
 		self.assertIn("450.000", description)
 		self.assertIn("30 %", description)
-		self.client.assert_not_called()
+		self.api.put.assert_called_once_with("products/20", data={"regular_price": "380.0"})
+
+	def test_avant_migration_tarif_envoye_sans_lire_ni_ecrire_les_alertes(self):
+		self.f.db.has_column.return_value = False
+		self.calcul.couts["P-P-400-L"] = 600
+		self.api.get.return_value.json.return_value["regular_price"] = "350"
+		self.sync.run()
+		self.api.put.assert_called_once_with("products/20", data={"regular_price": "375.0"})
+		self.f.db.has_column.assert_called_with(P.LIEN, P.ALERTES)
+		self.f.db.get_value.assert_not_called()
+		self.f.db.set_value.assert_not_called()
+		self.f.db.commit.assert_not_called()
 
 	def test_garde_fou_strictement_superieur_au_seuil_arrondi(self):
 		self.article.item_code = "A"
@@ -100,7 +124,7 @@ class TestPrixSite(unittest.TestCase):
 		self.api.put.assert_called_once_with("products/20", data={"regular_price": "13.0"})
 		self.calcul.couts["A"] = 9.3
 		self.sync.run()
-		self.api.put.assert_called_once()
+		self.api.put.assert_called_with("products/20", data={"regular_price": "10"})
 		self.f.log_error.assert_called_once()
 
 	def test_creation_meme_calcul_et_liste_si_bloque(self):
@@ -122,10 +146,11 @@ class TestPrixSite(unittest.TestCase):
 		self.assertIn(P.__name__ + ".run_item_price_sync_in_background", hooks.scheduler_events["cron"]["45 1 * * *"])
 		self.assertEqual(hooks.doc_events["Item Price"]["on_update"], P.__name__ + ".update_item_price_for_woocommerce_item_from_hook")
 		autre = frappe._dict(self.serveur, name="autre", price_list="Compte Pro")
-		with patch("woocommerce_fusion.tasks.sync_item_discount.SynchroniseItemDiscount") as remises:
-			P.SynchroniseItemPrice([autre, self.serveur], job["item_code"], job["price_list"]).run()
-			remises.assert_called_once_with(servers=[self.serveur], item_code=doc.item_code)
-			remises.return_value.run.assert_called_once()
+		with patch.object(P.SynchroniseItemPrice, "get_wc_servers", return_value=[autre, self.serveur]):
+			self.f.enqueue.call_args.args[0](item_code=job["item_code"], price_list=job["price_list"])
+		self.f.only_for.assert_not_called()
+		self.remises.assert_called_once_with(servers=[self.serveur], item_code=doc.item_code)
+		self.remises.return_value.run.assert_called_once()
 		self.articles.assert_called_once_with("site", doc.item_code)
 		self.api.put.assert_called_once_with("products/20", data={"regular_price": "441.0"})
 		self.assertEqual(P.preparer_prix(autre)[0].prix_envoye, 375)
@@ -137,7 +162,10 @@ class TestPrixSite(unittest.TestCase):
 		self.serveur.enable_price_list_sync = 1
 		self.article.variant_of = "Modele"
 		self.sync.run()
+		self.sync.run()
 		self.f.log_error.assert_called_once()
+		self.f.db.set_value.assert_called_once()
+		self.assertEqual(self.f.db.get_value.call_args.args[1]["name"], "lien")
 		self.prix.clear()
 		self.sync.run()
 		self.client.assert_not_called()
@@ -148,3 +176,14 @@ class TestPrixSite(unittest.TestCase):
 		self.f.log_error.assert_called_once()
 		self.api.put.assert_not_called()
 		self.f.db.set_value.assert_not_called()
+
+	def test_passes_reservees_au_system_manager(self):
+		self.f.only_for.side_effect = PermissionError
+		with patch.object(P, "SynchroniseItemPrice") as synchro:
+			for methode in (P.run_item_price_sync, P.run_item_price_sync_in_background):
+				with self.assertRaises(PermissionError):
+					methode()
+				self.f.only_for.assert_called_once_with("System Manager")
+				self.f.only_for.reset_mock()
+			self.f.enqueue.assert_not_called()
+			synchro.assert_not_called()

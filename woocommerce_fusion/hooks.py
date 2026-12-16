@@ -127,6 +127,7 @@ doc_events = {
 	},
 	"Pricing Rule": {
 		"on_update": "woocommerce_fusion.tasks.sync_item_discount.update_item_discount_for_woocommerce_from_hook",
+		"on_trash": "woocommerce_fusion.tasks.sync_item_discount.update_item_discount_for_woocommerce_from_hook",
 	},
 	"Item Price": {
 		"on_update": "woocommerce_fusion.tasks.sync_item_prices.update_item_price_for_woocommerce_item_from_hook"

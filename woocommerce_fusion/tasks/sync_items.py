@@ -14,7 +14,7 @@ from jsonpath_ng.ext import parse
 from woocommerce_fusion.exceptions import SyncDisabledError
 from woocommerce_fusion.tasks.sync import SynchroniseWooCommerce
 from woocommerce_fusion.tasks.utils import APIWithRequestLogging
-from woocommerce_fusion.tasks.sync_item_discount import sync_single_item_discount
+from woocommerce_fusion.tasks.sync_item_discount import _sync_single_item_discount
 from woocommerce_fusion.tasks.sync_brands_attributes import sync_attribute, sync_brand
 from woocommerce_fusion.tasks.sync_categories import sync_single_item_group, _sha1_of_remote
 from woocommerce_fusion.woocommerce.doctype.woocommerce_product.woocommerce_product import (
@@ -801,7 +801,7 @@ class SynchroniseItem(SynchroniseWooCommerce):
 
 			suivi.etape("finitions")
 			# Sync item discount
-			sync_price = sync_single_item_discount(
+			sync_price = _sync_single_item_discount(
 				item_code=self.item.item.item_code,
 				woocommerce_server=self.woocommerce_product.woocommerce_server,
 			)
@@ -1381,9 +1381,7 @@ def get_item_price_rate(item: ERPNextItemToSync):
 	code = item.item.item_code
 	prix = prix_site([item.item], serveur.price_list)[code]
 	if prix["bloque_garde_fou"]:
-		# Le nouveau produit n'a pas encore de prix public à conserver.
 		signaler_cout(code, prix)
-		return prix["prix_liste"]
 	return prix["prix_envoye"]
 
 

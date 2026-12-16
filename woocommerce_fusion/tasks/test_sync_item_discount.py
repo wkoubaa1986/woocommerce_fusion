@@ -8,6 +8,7 @@ import frappe
 from customization_app import marge_minimale as M
 from woocommerce_fusion import hooks
 from woocommerce_fusion.tasks import sync_item_discount as D
+from woocommerce_fusion.tasks import sync_item_prices as P
 
 REGLES = [dict(min_qty=q, pct=p, regle=str(q)) for q, p in ((10, 5), (30, 10), (70, 15))]
 PROMO = dict(min_qty=1, montant=1, valid_from="2026-12-01", valid_upto="2026-12-31")
@@ -21,6 +22,7 @@ class TestRemises(unittest.TestCase):
         self.article = frappe._dict(item_code="A", lien="l1", woocommerce_id="20", variant_of="Modele", id_modele=10)
         self.articles = [self.article]
         self.f = self.enterContext(patch.object(D, "frappe"))
+        self.enterContext(patch.object(P, "frappe", self.f))
         self.f.flags = frappe._dict()
         self.f.get_doc.return_value = self.serveur
         self.f.db.sql.return_value = self.articles
@@ -40,7 +42,6 @@ class TestRemises(unittest.TestCase):
 
     def tearDown(self):
         self.api.get.assert_not_called()
-        self.f.db.commit.assert_not_called()
 
     def test_apercu_sans_ecriture_ni_initialisation_http(self):
         self.f.db.has_column.return_value = False
@@ -56,6 +57,34 @@ class TestRemises(unittest.TestCase):
         self.assertEqual(d["date_on_sale_to_gmt"], "2026-12-31T23:59:59")
         self.client.assert_not_called()
         self.f.db.set_value.assert_not_called()
+        self.f.db.commit.assert_not_called()
+
+    def test_synchronisation_avant_migration_sans_empreinte(self):
+        self.f.db.has_column.return_value = False
+        self.assertEqual(self.sync.run()[0]["statut"], "envoye")
+        self.assertIn("NULL AS empreinte", self.f.db.sql.call_args.args[0])
+        self.api.put.assert_called_once()
+        self.f.db.set_value.assert_not_called()
+        self.f.db.commit.assert_not_called()
+
+    def test_chaque_empreinte_est_validee_avant_le_put_suivant(self):
+        self.articles.append(frappe._dict(self.article, item_code="B", lien="l2", woocommerce_id="21"))
+        self.regles["B"] = REGLES
+        self.prix["B"] = 33
+        journal = []
+
+        def envoyer(endpoint, payload):
+            journal.append(endpoint)
+            rep = Mock(status_code=200)
+            rep.json.return_value = {"id": int(endpoint.split("/")[-1])}
+            return rep
+
+        self.api.put.side_effect = envoyer
+        self.f.db.set_value.side_effect = lambda dt, lien, *a, **kw: journal.append(lien)
+        self.f.db.commit.side_effect = lambda: journal.append("commit")
+        self.sync.run()
+        self.assertEqual(journal, ["products/10/variations/20", "l1", "commit",
+                                   "products/10/variations/21", "l2", "commit"])
 
     def test_cout_seul_change_une_seule_ecriture_puis_silence(self):
         a, = self.sync.run()
@@ -63,6 +92,7 @@ class TestRemises(unittest.TestCase):
         self.f.db.set_value.assert_called_once_with(D.LIEN, "l1", D.EMPREINTE, a["empreinte"], update_modified=False)
         self.calcul.couts["A"] = 22.381
         self.assertEqual(self.sync.run()[0]["statut"], "identique")
+        self.f.db.commit.assert_called_once()
         self.api.put.assert_called_once()
         self.client.assert_called_once()
         self.calcul.couts["A"] = 24
@@ -90,6 +120,7 @@ class TestRemises(unittest.TestCase):
         self.api.put.side_effect = TimeoutError
         self.assertEqual(self.sync.run()[0]["statut"], "erreur")
         self.f.db.set_value.assert_not_called()
+        self.f.db.commit.assert_not_called()
         self.assertEqual(self.f.log_error.call_count, 3)
 
     def test_seuil_commun_repli_sur_remise_montrable_et_arrondi_du_site(self):
@@ -161,8 +192,31 @@ class TestRemises(unittest.TestCase):
         self.assertFalse(self.sync.run())
         self.serveur.enable_discount_sync = 1
         self.article.id_modele = ""
+        lien = frappe._dict(name="l1")
+        self.f.db.get_value.return_value = lien
+        self.f.db.set_value.side_effect = lambda dt, nom, champ, v, **kw: lien.update({champ: v})
         self.assertEqual(self.sync.run()[0]["statut"], "lien_incomplet")
+        self.sync.run()
+        P.signaler_lien("A", "l1", "site")
+        self.f.log_error.assert_called_once()
+        self.f.db.set_value.assert_called_once()
+        self.assertEqual(self.f.db.get_value.call_args.args[1]["name"], "l1")
+        self.assertEqual(self.f.db.commit.call_count, 3)
         self.client.assert_not_called()
+
+    def test_passes_reservees_au_system_manager(self):
+        self.f.only_for.side_effect = PermissionError
+        with patch.object(D, "SynchroniseItemDiscount") as synchro:
+            for methode, args in [(D.run_item_discount_sync, ()), (D.run_item_discount_sync_in_background, ()),
+                                  (D.sync_discounts_for_price_list, ("site",)), (D.sync_single_item_discount, ())]:
+                with self.assertRaises(PermissionError):
+                    methode(*args)
+                self.f.only_for.assert_called_once_with("System Manager")
+                self.f.only_for.reset_mock()
+            self.f.enqueue.assert_not_called()
+            self.f.get_doc.assert_not_called()
+            self.f.get_all.assert_not_called()
+            synchro.assert_not_called()
 
     def test_branchements(self):
         self.assertIn(D.__name__ + ".run_item_discount_sync_in_background", hooks.scheduler_events["cron"]["15 3 * * *"])
@@ -171,3 +225,31 @@ class TestRemises(unittest.TestCase):
         D.update_item_discount_for_woocommerce_from_hook(frappe._dict(doctype="Pricing Rule", name="R"))
         self.assertTrue(self.f.enqueue.call_args.kwargs["enqueue_after_commit"])
         self.assertEqual(self.f.enqueue.call_args.kwargs["pricing_rule_name"], "R")
+        premier = self.f.enqueue.call_args.kwargs
+        self.assertTrue(premier["deduplicate"])
+        for nom in ("R", "R2"):
+            D.update_item_discount_for_woocommerce_from_hook(frappe._dict(doctype="Pricing Rule", name=nom))
+            self.assertEqual(self.f.enqueue.call_args.kwargs["job_id"] == premier["job_id"], nom == "R")
+
+    def test_suppression_apres_commit_sans_filtre_sur_les_enfants_disparus(self):
+        self.assertEqual(hooks.doc_events["Pricing Rule"]["on_trash"],
+                         D.__name__ + ".update_item_discount_for_woocommerce_from_hook")
+        doc = frappe._dict(doctype="Pricing Rule", name="R")
+        D.update_item_discount_for_woocommerce_from_hook(doc, "on_update")
+        maj = self.f.enqueue.call_args.kwargs["job_id"]
+        D.update_item_discount_for_woocommerce_from_hook(doc, "on_trash")
+        job = self.f.enqueue.call_args
+        self.assertNotEqual(job.kwargs["job_id"], maj)
+        self.assertTrue(job.kwargs["enqueue_after_commit"])
+        self.assertEqual(self.f.db.sql.call_args.args[1]["regle"], "R")
+        self.assertEqual(job.kwargs["liens"], ["l1"])
+        self.regles.clear()
+        self.article.empreinte = "ancienne offre"
+        self.articles.append(frappe._dict(self.article, item_code="B", lien="l2", woocommerce_id="21"))
+        with patch.object(D.SynchroniseItemDiscount, "get_wc_servers", return_value=[self.serveur]):
+            job.args[0](pricing_rule_name=job.kwargs["pricing_rule_name"], liens=job.kwargs["liens"])
+        self.assertIsNone(self.f.db.sql.call_args.args[1]["regle"])
+        self.api.put.assert_called_once()
+        self.assertEqual(self.api.put.call_args.args[1]["sale_price"], "")
+        self.assertEqual(self.api.put.call_args.args[1]["tiered_pricing_fixed_rules"], {})
+        self.f.only_for.assert_not_called()

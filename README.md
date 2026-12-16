@@ -7,26 +7,32 @@ WooCommerce connector for ERPNext v15
 
 This app allows you to synchronise your ERPNext site with **multiple** WooCommerce websites
 
-### Aqua World · 3.11.12
+### Aqua World · 3.11.13
 
 Pour « Vente standard », la création, la modification d’un tarif et le passage de 01 h 45
 utilisent le prix de base de la commande. Chaque variante garde son coût et sa TVA, y compris
 si son prix de liste vient du modèle. La baisse du coût permet de revenir au prix de liste.
 Les autres listes gardent leur tarif public. La synchronisation ne modifie aucun Item Price.
 
-Au-delà de 30 % de hausse après arrondi, le prix du produit existant reste intact. Un produit
-neuf démarre au tarif de liste. Le journal des erreurs signale le coût une fois par article
-et par niveau de coût. Les empreintes sont conservées sur le premier lien de l’article dans
-`Item WooCommerce Server.woocommerce_price_alert_hashes`. Une base relevée perd ses remises,
-même si la hausse est bloquée. La modification d’un tarif relance le contrôle des remises
-après la mise à jour du prix. Leur passage quotidien reste à 03 h 15.
+Au-delà de 30 % de hausse après arrondi, le site reçoit le prix de liste, y compris si le tarif
+change. Le journal des erreurs signale le coût une fois par article et par plancher arrondi.
+Les empreintes sont conservées sur le premier lien de l’article dans
+`Item WooCommerce Server.woocommerce_price_alert_hashes`. Un lien incomplet est signalé
+une fois sur le lien concerné. Chaque alerte et chaque empreinte de remise confirmée sont
+validées en base immédiatement pour libérer le lien.
+
+Une base relevée perd ses remises, même si la hausse est bloquée. Après la modification
+d’un tarif ou un relèvement à 01 h 45, le contrôle des remises suit la mise à jour du prix.
+La suppression d’une règle relance ce contrôle pour les liens concernés après validation
+de la suppression. Le passage quotidien reste à 03 h 15. Les lancements manuels des passes
+de prix et de remises sont réservés au rôle System Manager.
 
 Pour vérifier les montants sans écriture ni appel HTTP, utiliser
 `woocommerce_fusion.tasks.sync_item_prices.preparer_prix(serveur)` et
 `woocommerce_fusion.tasks.sync_item_discount.preparer_remises(serveur)`. Le rapport
 `customization_app.rapport_marge_affichage.rapport()` présente les prix prévus dans `site`.
-Un prix bloqué apparaît avec `prix_envoye` vide. La synchronisation réelle requiert la
-mise à jour du DocType des liens et le calcul commun de `customization_app`.
+Un relèvement bloqué apparaît avec le tarif de liste dans `prix_envoye`. Avant la migration
+des colonnes de suivi, la synchronisation continue sans les empreintes ou alertes manquantes.
 
 ### Aqua World · 3.11.11
 
@@ -43,8 +49,7 @@ d’envoi reste intact. Le premier passage initialise le suivi des articles ayan
 
 Pour la recette hors envoi, `woocommerce_fusion.tasks.sync_item_discount.preparer_remises(serveur)`
 prend le document du serveur et renvoie le plan de synchronisation sans appel HTTP ni écriture,
-même avant la migration du champ. La synchronisation réelle requiert ce champ et les nouveaux
-événements du planificateur.
+même avant la migration du champ.
 
 ### Aqua World · 3.11.10
 
