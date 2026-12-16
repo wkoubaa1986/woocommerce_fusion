@@ -11,7 +11,8 @@
   "woocommerce_server",
   "view_product",
   "woocommerce_last_sync_hash",
-  "woocommerce_discount_hash"
+  "woocommerce_discount_hash",
+  "woocommerce_price_alert_hashes"
  ],
  "fields": [
   {
@@ -54,12 +55,20 @@
    "label": "Empreinte des remises envoyées",
    "no_copy": 1,
    "read_only": 1
+  },
+  {
+   "fieldname": "woocommerce_price_alert_hashes",
+   "fieldtype": "Long Text",
+   "hidden": 1,
+   "label": "Empreintes des coûts déjà signalés",
+   "no_copy": 1,
+   "read_only": 1
   }
  ],
  "index_web_pages_for_search": 1,
  "istable": 1,
  "links": [],
- "modified": "2026-12-16 11:23:49.719836",
+ "modified": "2026-12-16 13:52:32.000000",
  "modified_by": "Administrator",
  "module": "WooCommerce",
  "name": "Item WooCommerce Server",

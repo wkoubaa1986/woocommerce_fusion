@@ -92,7 +92,7 @@ def _articles_site(serveur, item_code=None, pricing_rule_name=None, *, apercu=Fa
         WHERE l.parenttype='Item' AND l.parentfield='woocommerce_servers'
           AND l.woocommerce_server=%(serveur)s AND l.enabled=1 AND IFNULL(l.woocommerce_id,'')!=''
           AND i.disabled=0 AND i.custom_sync_avec_woocommerce=1 AND i.has_variants=0
-          AND (%(article)s IS NULL OR i.name=%(article)s)
+          AND (%(article)s IS NULL OR i.name=%(article)s OR i.variant_of=%(article)s)
           AND (%(regle)s IS NULL OR EXISTS (
               SELECT 1 FROM `tabPricing Rule Item Code` c
               WHERE c.parent=%(regle)s AND c.item_code=i.name
@@ -115,26 +115,22 @@ def preparer_remises(serveur, item_code=None, pricing_rule_name=None, *, apercu=
         return []
     liste = serveur.price_list
     regles = tarifs.paliers(articles, liste, site=True)
-    # Au premier passage, ne pas effacer d'éventuelles promotions manuelles d'articles
-    # étrangers à nos règles. Après un premier envoi, suivre aussi la disparition d'une règle.
-    suivis = [a for a in articles if a.empreinte or a.item_code in regles]
-    codes = [a.item_code for a in suivis]
-    prix = tarifs.prix(codes, liste)
-    taxes = tarifs.taux_tva(codes)
-    calcul = marge.Affichage(codes)
+    prix = marge.prix_site(articles, liste, regles)
     resultat = []
-    for a in suivis:
+    for a in articles:
         code = a.item_code
+        d = prix[code]
+        # Une base relevée perd aussi les anciennes promotions dès le premier passage.
+        # Pour les autres, préserver les offres manuelles sans règle ni historique.
+        if not (a.empreinte or code in regles or d["releve"]):
+            continue
         identifiant = cint(a.woocommerce_id)
         if not identifiant or (a.variant_of and not cint(a.id_modele)):
             resultat.append(dict(item_code=code, statut="lien_incomplet"))
             continue
         endpoint = (f"products/{cint(a.id_modele)}/variations/{identifiant}" if a.variant_of
                     else f"products/{identifiant}")
-        base = flt(prix.get(code))
-        tva = taxes.get(code, tarifs.TVA_PAR_DEFAUT)
-        visibles = calcul.prix(code, liste, base, tva, regles.get(code), decimales=2)["paliers"]
-        payload = donnees_remises(base, visibles)
+        payload = donnees_remises(flt(d["prix_commande"]), d["paliers"])
         signature = empreinte(serveur.name, endpoint, payload)
         resultat.append(dict(item_code=code, lien=a.lien, endpoint=endpoint, payload=payload,
                              empreinte=signature, statut="identique" if signature == a.empreinte else "a_envoyer"))

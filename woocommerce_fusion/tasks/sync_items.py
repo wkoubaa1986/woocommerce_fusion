@@ -1371,27 +1371,20 @@ def get_list_of_wc_products(
 
 
 def get_item_price_rate(item: ERPNextItemToSync):
-	"""
-	Get the Item Price if Item Price sync is enabled
-	"""
-	# Check if the Item Price sync is enabled
-	wc_server = frappe.get_cached_doc(
-		"WooCommerce Server", item.item_woocommerce_server.woocommerce_server
-	)
-	if wc_server.enable_price_list_sync:
-		item_prices = frappe.get_all(
-			"Item Price",
-			filters={"item_code": item.item.item_code, "price_list": wc_server.price_list},
-			fields=["price_list_rate", "valid_upto"],
-		)
-		return next(
-			(
-				price.price_list_rate
-				for price in item_prices
-				if not price.valid_upto or price.valid_upto > now()
-			),
-			None,
-		)
+	"""À la création aussi, lire le tarif public du serveur et contrôler sa marge."""
+	from customization_app.marge_minimale import prix_site
+	from woocommerce_fusion.tasks.sync_item_prices import signaler_cout
+
+	serveur = frappe.get_cached_doc("WooCommerce Server", item.item_woocommerce_server.woocommerce_server)
+	if not serveur.enable_price_list_sync or not serveur.price_list:
+		return None
+	code = item.item.item_code
+	prix = prix_site([item.item], serveur.price_list)[code]
+	if prix["bloque_garde_fou"]:
+		# Le nouveau produit n'a pas encore de prix public à conserver.
+		signaler_cout(code, prix)
+		return prix["prix_liste"]
+	return prix["prix_envoye"]
 
 
 def clear_sync_hash_and_run_item_sync(item_code: str):

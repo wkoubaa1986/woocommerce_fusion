@@ -108,6 +108,37 @@ class TestRemises(unittest.TestCase):
             self.calcul.couts["A"] = cout
             self.assertEqual(len(self.sync.run()[0]["payload"]["tiered_pricing_fixed_rules"]), 3)
 
+    def test_base_relevee_efface_toute_offre_meme_sans_historique_ou_si_bloquee(self):
+        self.serveur.price_list = "Vente standard"
+        self.regles.clear()
+        for cout in (24, 50):
+            self.calcul.couts["A"] = cout
+            p, = D.preparer_remises(self.serveur)
+            self.assertEqual(p["payload"]["sale_price"], "")
+            self.assertEqual(p["payload"]["tiered_pricing_fixed_rules"], {})
+            self.assertNotIn("regular_price", p["payload"])
+        # Même un prix fixe situé entre le seuil et le plancher arrondi ne doit pas revenir.
+        self.calcul.couts["A"] = 24
+        self.regles["A"] = [dict(min_qty=1, fixe=33.7), dict(min_qty=10, pct=1)]
+        p, = D.preparer_remises(self.serveur)
+        self.assertEqual(p["payload"]["sale_price"], "")
+        self.assertEqual(p["payload"]["tiered_pricing_fixed_rules"], {})
+        self.client.assert_not_called()
+
+    def test_cartouches_variantes_liste_du_modele_et_retour_apres_baisse_du_cout(self):
+        self.serveur.price_list = "Vente standard"
+        self.prix.clear()
+        self.prix["Modele"] = 10
+        self.regles["A"] = [dict(min_qty=q, pct=p) for q, p in ((10, 10), (30, 15), (70, 20))]
+        self.calcul.couts["A"] = 8
+        p, = self.sync.run()
+        self.assertFalse(p["payload"]["tiered_pricing_fixed_rules"])
+        self.article.empreinte = p["empreinte"]
+        self.calcul.couts["A"] = 4
+        p, = self.sync.run()
+        self.assertEqual(p["statut"], "envoye")
+        self.assertEqual(p["payload"]["tiered_pricing_fixed_rules"], {"10": 9, "30": 8.5, "70": 8})
+
     def test_suppression_derniere_regle_et_article_jamais_gere(self):
         self.regles.clear()
         self.assertEqual(self.sync.run(), [])

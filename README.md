@@ -7,6 +7,27 @@ WooCommerce connector for ERPNext v15
 
 This app allows you to synchronise your ERPNext site with **multiple** WooCommerce websites
 
+### Aqua World · 3.11.12
+
+Pour « Vente standard », la création, la modification d’un tarif et le passage de 01 h 45
+utilisent le prix de base de la commande. Chaque variante garde son coût et sa TVA, y compris
+si son prix de liste vient du modèle. La baisse du coût permet de revenir au prix de liste.
+Les autres listes gardent leur tarif public. La synchronisation ne modifie aucun Item Price.
+
+Au-delà de 30 % de hausse après arrondi, le prix du produit existant reste intact. Un produit
+neuf démarre au tarif de liste. Le journal des erreurs signale le coût une fois par article
+et par niveau de coût. Les empreintes sont conservées sur le premier lien de l’article dans
+`Item WooCommerce Server.woocommerce_price_alert_hashes`. Une base relevée perd ses remises,
+même si la hausse est bloquée. La modification d’un tarif relance le contrôle des remises
+après la mise à jour du prix. Leur passage quotidien reste à 03 h 15.
+
+Pour vérifier les montants sans écriture ni appel HTTP, utiliser
+`woocommerce_fusion.tasks.sync_item_prices.preparer_prix(serveur)` et
+`woocommerce_fusion.tasks.sync_item_discount.preparer_remises(serveur)`. Le rapport
+`customization_app.rapport_marge_affichage.rapport()` présente les prix prévus dans `site`.
+Un prix bloqué apparaît avec `prix_envoye` vide. La synchronisation réelle requiert la
+mise à jour du DocType des liens et le calcul commun de `customization_app`.
+
 ### Aqua World · 3.11.11
 
 La synchronisation des remises utilise le réglage de marge de `customization_app`. Elle évalue

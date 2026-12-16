@@ -1,196 +1,161 @@
+"""Synchroniser le prix public du serveur sans modifier les lignes Item Price."""
+
+from hashlib import sha256
 from time import sleep
-from typing import List, Optional
+from typing import Optional
 
 import frappe
 from erpnext.stock.doctype.item_price.item_price import ItemPrice
-from frappe import qb
-from frappe.query_builder import Criterion
-from frappe.utils import flt, nowdate
+from frappe.utils import flt
 
+from customization_app import marge_minimale as marge, tarifs_affichage as tarifs
 from woocommerce_fusion.tasks.sync import SynchroniseWooCommerce
 from woocommerce_fusion.tasks.utils import APIWithRequestLogging
-from woocommerce_fusion.woocommerce.doctype.woocommerce_server.woocommerce_server import (
-	WooCommerceServer,
-)
+
+LIEN = "Item WooCommerce Server"
+ALERTES = "woocommerce_price_alert_hashes"
 
 
 def update_item_price_for_woocommerce_item_from_hook(doc, method):
-	if not frappe.flags.in_test:
-		if doc.doctype == "Item Price":
-			# item_price_doc n'est PLUS transmis : la synchro re-requête la bonne
-			# ligne de prix standard — la sauvegarde d'un prix client-spécifique ou
-			# expiré ne doit jamais écraser le prix public de la boutique.
-			frappe.enqueue(
-				"woocommerce_fusion.tasks.sync_item_prices.run_item_price_sync",
-				enqueue_after_commit=True,
-				item_code=doc.item_code,
-				job_id=f"wc_price_sync::{doc.item_code}",
-				deduplicate=True,
-			)
+	if frappe.flags.in_test or doc.doctype != "Item Price":
+		return
+	# Relire le tarif public en vigueur après validation. Un tarif nominatif, futur ou
+	# expiré ne doit jamais remplacer celui du serveur, ni appeler les autres listes.
+	frappe.enqueue(
+		"woocommerce_fusion.tasks.sync_item_prices.run_item_price_sync",
+		enqueue_after_commit=True,
+		item_code=doc.item_code,
+		price_list=doc.price_list,
+		job_id=f"wc_price_sync::{doc.price_list}::{doc.item_code}",
+		deduplicate=True,
+	)
 
 
 @frappe.whitelist()
 def run_item_price_sync_in_background():
-	# 7200 s : ~1000 liens × (délai par article + 2 requêtes) ne tient pas en 1 h —
-	# le timeout de 3600 tuait le job avant la fin de la liste (queue de la liste
-	# jamais synchronisée).
+	# La passe complète sur les liens et leurs variantes peut dépasser une heure.
 	frappe.enqueue(run_item_price_sync, queue="long", timeout=7200)
 
 
 @frappe.whitelist()
 def run_item_price_sync(
-	item_code: Optional[str] = None, item_price_doc: Optional[ItemPrice] = None
+	item_code: Optional[str] = None, item_price_doc: Optional[ItemPrice] = None,
+	price_list: Optional[str] = None,
 ):
 	# item_price_doc est conservé pour compatibilité d'appel mais ignoré (voir hook).
-	sync = SynchroniseItemPrice(item_code=item_code)
-	sync.run()
+	SynchroniseItemPrice(item_code=item_code, price_list=price_list).run()
 	return True
 
 
+def preparer_prix(serveur, item_code=None):
+	"""Plan en lecture seule, sans client HTTP, alerte ou écriture, même avant migration."""
+	if not (serveur.enable_sync and serveur.enable_price_list_sync and serveur.price_list):
+		return []
+	articles = tarifs.articles_site(serveur.name, item_code)
+	prix = marge.prix_site(articles, serveur.price_list)
+	return [
+		frappe._dict(a, **prix[a.item_code])
+		for a in articles if prix[a.item_code]["prix_liste"] is not None
+	]
+
+
+def signaler_cout(article, decision):
+	"""Une alerte par niveau de coût, même si deux jobs ou deux serveurs voient le même article."""
+	if not decision["bloque_garde_fou"]:
+		return
+	# Même premier lien pour tous les serveurs. Relire sous verrou pour ne pas
+	# doubler une alerte si la passe de nuit croise le hook du prix.
+	lien = frappe.db.get_value(
+		LIEN, {"parenttype": "Item", "parentfield": "woocommerce_servers", "parent": article},
+		["name", ALERTES], order_by="name asc", as_dict=True, for_update=True,
+	)
+	if not lien:
+		return
+	cout = decision["cout_ht"]
+	empreinte = sha256(f"{article}|{cout:.6f}".encode()).hexdigest()
+	connues = (lien.get(ALERTES) or "").splitlines()
+	if empreinte in connues:
+		return
+	base, plancher = decision["prix_liste"], decision["prix_commande"]
+	frappe.log_error(
+		f"WooCommerce · prix bloqué, coût à vérifier · {article}"[:130],
+		f"Article {article}. Coût HT {cout:.3f} DT. Vente standard {base:.3f} DT. "
+		f"Plancher {plancher:.3f} DT (+{(plancher / base - 1) * 100:.1f} %). "
+		"Le relèvement dépasse 30 %. Aucun relèvement envoyé. Vérifier la valorisation de cet article.",
+		reference_doctype="Item", reference_name=article,
+	)
+	frappe.db.set_value(LIEN, lien.name, ALERTES, "\n".join([*connues, empreinte]), update_modified=False)
+
+
 class SynchroniseItemPrice(SynchroniseWooCommerce):
-	"""
-	Class for managing synchronisation of ERPNext Items with WooCommerce Products
-	"""
-
-	item_code: Optional[str]
-	item_price_list: List
-
-	def __init__(
-		self,
-		servers: List[WooCommerceServer | frappe._dict] = None,
-		item_code: Optional[str] = None,
-	) -> None:
+	def __init__(self, servers=None, item_code=None, price_list=None):
 		super().__init__(servers)
 		self.item_code = item_code
+		self.price_list = price_list
 		self.wc_server = None
 		self.item_price_list = []
 
-	def run(self) -> None:
-		"""
-		Run synchornisation
-		"""
+	def run(self):
 		for server in self.servers:
+			if self.price_list and self.price_list != server.price_list:
+				continue
 			self.wc_server = server
 			self.get_erpnext_item_prices()
 			self.sync_items_with_woocommerce_products()
+			if self.item_code and self.item_price_list:
+				# Un nouveau tarif peut invalider une promotion ou un palier avant la passe de nuit.
+				from woocommerce_fusion.tasks.sync_item_discount import SynchroniseItemDiscount
 
-	def get_erpnext_item_prices(self) -> None:
-		"""
-		Get list of ERPNext Item Prices to synchronise.
+				SynchroniseItemDiscount(servers=[server], item_code=self.item_code).run()
 
-		Seule la ligne de prix PUBLIQUE et VALIDE compte : prix de vente, sans
-		client attaché, dans la fenêtre valid_from/valid_upto. Sans ces filtres,
-		un prix client-spécifique ou expiré de la même liste écrasait le prix de
-		la boutique.
-		"""
-		self.item_price_list = []
-		if (
-			self.wc_server.enable_sync
-			and self.wc_server.enable_price_list_sync
-			and self.wc_server.price_list
-		):
-			ip = qb.DocType("Item Price")
-			iwc = qb.DocType("Item WooCommerce Server")
-			item = qb.DocType("Item")
-			aujourd_hui = nowdate()
-			and_conditions = []
-			and_conditions.append(ip.price_list == self.wc_server.price_list)
-			and_conditions.append(iwc.woocommerce_server == self.wc_server.name)
-			and_conditions.append(item.disabled == 0)
-			and_conditions.append(iwc.woocommerce_id.isnotnull())
-			# un woocommerce_id VIDE passe isnotnull() puis fait planter la
-			# construction du nom — 31 liens en base étaient dans ce cas
-			and_conditions.append(iwc.woocommerce_id != "")
-			and_conditions.append(iwc.enabled == 1)
-			and_conditions.append(ip.selling == 1)
-			and_conditions.append(ip.customer.isnull())
-			and_conditions.append(ip.valid_from.isnull() | (ip.valid_from <= aujourd_hui))
-			and_conditions.append(ip.valid_upto.isnull() | (ip.valid_upto >= aujourd_hui))
-			if self.item_code:
-				and_conditions.append(ip.item_code == self.item_code)
+	def get_erpnext_item_prices(self):
+		self.item_price_list = preparer_prix(self.wc_server, self.item_code)
 
-			self.item_price_list = (
-				qb.from_(ip)
-				.inner_join(iwc)
-				.on(iwc.parent == ip.item_code)
-				.inner_join(item)
-				.on(item.name == ip.item_code)
-				.select(
-					ip.name,
-					ip.item_code,
-					ip.price_list_rate,
-					iwc.woocommerce_server,
-					iwc.woocommerce_id,
-					item.variant_of,
-				)
-				.where(Criterion.all(and_conditions))
-				.run(as_dict=True)
-			)
-
-	def sync_items_with_woocommerce_products(self) -> None:
-		"""
-		Synchronise Item Prices with WooCommerce Products.
-
-		GET puis PUT directs sur le bon endpoint : une VARIANTE WooCommerce ne
-		répond que sur products/{parent}/variations/{id} — l'ancien chemin
-		(products/{id} pour tout le monde) faisait échouer chaque variante,
-		les 335 variantes liées n'ont donc jamais eu leur prix synchronisé.
-		Même mécanique que tasks/stock_update.py.
-		"""
-		if not self.item_price_list:
-			return
-
-		wc_api = APIWithRequestLogging(
-			url=self.wc_server.woocommerce_server_url,
-			consumer_key=self.wc_server.api_consumer_key,
-			consumer_secret=self.wc_server.api_consumer_secret,
-			version="wc/v3",
-			timeout=40,
-		)
-
-		for item_price in self.item_price_list:
+	def sync_items_with_woocommerce_products(self):
+		"""Comparer au prix réel du site, y compris au retour au prix de liste après baisse du coût."""
+		wc_api = None
+		for ligne in self.item_price_list:
+			if ligne.bloque_garde_fou:
+				continue
 			try:
-				endpoint = self._endpoint_produit(item_price)
+				endpoint = self._endpoint_produit(ligne)
 				if not endpoint:
-					continue  # variante sans parent lié : déjà loggé
-
+					continue
+				if wc_api is None:
+					wc_api = APIWithRequestLogging(
+						url=self.wc_server.woocommerce_server_url,
+						consumer_key=self.wc_server.api_consumer_key,
+						consumer_secret=self.wc_server.api_consumer_secret,
+						version="wc/v3", timeout=40,
+					)
 				response = wc_api.get(endpoint)
 				if response.status_code != 200:
-					raise ValueError(
-						f"GET {endpoint} -> {response.status_code}: {response.text[:300]}")
-
+					raise ValueError(f"GET {endpoint} -> {response.status_code}")
 				prix_woo = flt(response.json().get("regular_price") or 0)
-				prix_erp = flt(item_price.price_list_rate)
+				prix_erp = ligne.prix_envoye
 				if abs(prix_woo - prix_erp) > 0.0005:
 					reponse_put = wc_api.put(endpoint, data={"regular_price": str(prix_erp)})
 					if reponse_put.status_code != 200:
-						raise ValueError(
-							f"PUT {endpoint} -> {reponse_put.status_code}: {reponse_put.text[:300]}")
+						raise ValueError(f"PUT {endpoint} -> {reponse_put.status_code}")
 			except Exception:
 				frappe.log_error(
-					f"WooCommerce Price Sync Error: {item_price.item_code}"[:100],
-					frappe.get_traceback(),
+					f"WooCommerce Price Sync Error: {ligne.item_code}"[:100], frappe.get_traceback()
 				)
+			sleep(max(0, flt(self.wc_server.price_list_delay_per_item)))
 
-			sleep(self.wc_server.price_list_delay_per_item)
+		# Ne pas conserver les verrous des alertes pendant les appels HTTP de la passe complète.
+		for ligne in self.item_price_list:
+			if ligne.bloque_garde_fou:
+				signaler_cout(ligne.item_code, ligne)
 
-	def _endpoint_produit(self, item_price) -> Optional[str]:
-		"""products/{id}, ou products/{parent}/variations/{id} pour une variante."""
+	def _endpoint_produit(self, item_price):
 		if not item_price.variant_of:
 			return f"products/{item_price.woocommerce_id}"
-
-		parent_item = frappe.get_doc("Item", item_price.variant_of)
-		parent_woocommerce_id = None
-		for parent_wc_site in parent_item.woocommerce_servers:
-			if parent_wc_site.woocommerce_server == item_price.woocommerce_server:
-				parent_woocommerce_id = parent_wc_site.woocommerce_id
-				break
-		if not parent_woocommerce_id:
+		if not item_price.id_modele:
 			frappe.log_error(
 				f"WooCommerce Price Sync Error: {item_price.item_code}"[:100],
-				f"Variante {item_price.item_code}: le modèle {item_price.variant_of} "
-				f"n'a pas de woocommerce_id pour {item_price.woocommerce_server} — "
-				f"prix non synchronisé.",
+				f"Variante {item_price.item_code} sans lien actif pour le modèle {item_price.variant_of} "
+				f"sur {item_price.woocommerce_server}. Prix non synchronisé.",
 			)
 			return None
-		return f"products/{parent_woocommerce_id}/variations/{item_price.woocommerce_id}"
+		return f"products/{item_price.id_modele}/variations/{item_price.woocommerce_id}"
