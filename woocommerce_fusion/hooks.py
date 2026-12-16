@@ -125,6 +125,9 @@ doc_events = {
 		"on_submit": "woocommerce_fusion.tasks.stock_update.update_stock_levels_for_woocommerce_item",
 		"on_cancel": "woocommerce_fusion.tasks.stock_update.update_stock_levels_for_woocommerce_item",
 	},
+	"Pricing Rule": {
+		"on_update": "woocommerce_fusion.tasks.sync_item_discount.update_item_discount_for_woocommerce_from_hook",
+	},
 	"Item Price": {
 		"on_update": "woocommerce_fusion.tasks.sync_item_prices.update_item_price_for_woocommerce_item_from_hook"
 	},
@@ -173,6 +176,10 @@ scheduler_events = {
         # quasi aucune écriture quand rien n'a changé.
         "45 1 * * *": [
             "woocommerce_fusion.tasks.sync_item_prices.run_item_price_sync_in_background"
+        ],
+        # Remises après les prix. Un coût ou une date peut changer sans modification de la règle.
+        "15 3 * * *": [
+            "woocommerce_fusion.tasks.sync_item_discount.run_item_discount_sync_in_background"
         ],
         # Filet de rattrapage : toute commande Woo récente absente d'ERPNext est
         # resynchronisée (sauf statut terminal ou suppression volontaire — la

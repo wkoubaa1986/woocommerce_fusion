@@ -803,7 +803,7 @@ class SynchroniseItem(SynchroniseWooCommerce):
 			# Sync item discount
 			sync_price = sync_single_item_discount(
 				item_code=self.item.item.item_code,
-				woocommerce_server=self.woocommerce_product.woocommerce_server if self.strict else None,
+				woocommerce_server=self.woocommerce_product.woocommerce_server,
 			)
 			# Sync item Brand and Unit of Measure
 			
@@ -857,7 +857,7 @@ class SynchroniseItem(SynchroniseWooCommerce):
 
 				
 			payload["shipping_class"] = shipping_slug
-			if sync_price['message']!="No Discounts":
+			if sync_price.get("promotion"):
 				Promo_id=40
 				if not(self.item.item.variant_of):
 					payload["tags"].append({"id": Promo_id})

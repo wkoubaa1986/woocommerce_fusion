@@ -7,6 +7,24 @@ WooCommerce connector for ERPNext v15
 
 This app allows you to synchronise your ERPNext site with **multiple** WooCommerce websites
 
+### Aqua World · 3.11.11
+
+La synchronisation des remises utilise le réglage de marge de `customization_app`. Elle évalue
+chaque promotion et chaque seuil sur le tarif TTC avant remise, y compris pour les variantes.
+Le prix de base du site reste celui de la synchronisation des prix. Les paliers et la promotion
+dès une unité sont envoyés ensemble. Une offre devenue insuffisante est effacée.
+
+Le traitement se déclenche sur la fiche article, après une modification de règle et chaque nuit
+à 03 h 15 (heure du site). L’empreinte `Item WooCommerce Server.woocommerce_discount_hash` est
+mise à jour après confirmation du produit par WooCommerce. Les passages suivants ignorent les
+résultats identiques et réessaient les échecs. Un article sans règle active et sans historique
+d’envoi reste intact. Le premier passage initialise le suivi des articles ayant une règle.
+
+Pour la recette hors envoi, `woocommerce_fusion.tasks.sync_item_discount.preparer_remises(serveur)`
+prend le document du serveur et renvoie le plan de synchronisation sans appel HTTP ni écriture,
+même avant la migration du champ. La synchronisation réelle requiert ce champ et les nouveaux
+événements du planificateur.
+
 ### Aqua World · 3.11.10
 
 La synchronisation vérifie chaque identifiant de média existant auprès de WordPress. Sur une réponse

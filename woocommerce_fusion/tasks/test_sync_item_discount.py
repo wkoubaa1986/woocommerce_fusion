@@ -1,0 +1,142 @@
+"""Synchronisation des promotions sur doublures exclusivement, sans base ni requête réseau."""
+
+import unittest
+from unittest.mock import Mock, patch
+
+import frappe
+
+from customization_app import marge_minimale as M
+from woocommerce_fusion import hooks
+from woocommerce_fusion.tasks import sync_item_discount as D
+
+REGLES = [dict(min_qty=q, pct=p, regle=str(q)) for q, p in ((10, 5), (30, 10), (70, 15))]
+PROMO = dict(min_qty=1, montant=1, valid_from="2026-12-01", valid_upto="2026-12-31")
+
+
+class TestRemises(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("frappe.local.flags", frappe._dict(), create=True))
+        self.enterContext(patch("requests.sessions.Session.send", side_effect=AssertionError("HTTP interdit")))
+        self.serveur = frappe._dict(name="site", price_list="Pro", enable_sync=1, discount_sync_delay=0)
+        self.article = frappe._dict(item_code="A", lien="l1", woocommerce_id="20", variant_of="Modele", id_modele=10)
+        self.articles = [self.article]
+        self.f = self.enterContext(patch.object(D, "frappe"))
+        self.f.flags = frappe._dict()
+        self.f.get_doc.return_value = self.serveur
+        self.f.db.sql.return_value = self.articles
+        self.api = Mock()
+        self.api.put.return_value = Mock(status_code=200)
+        self.api.put.return_value.json.return_value = {"id": 20}
+        self.client = self.enterContext(patch.object(D.SynchroniseItemDiscount, "get_wc_api", return_value=self.api))
+        self.regles = {"A": REGLES + [PROMO]}
+        self.prix = {"A": 33}
+        self.enterContext(patch.object(D.tarifs, "paliers", return_value=self.regles))
+        self.enterContext(patch.object(D.tarifs, "prix", return_value=self.prix))
+        self.enterContext(patch.object(D.tarifs, "taux_tva", return_value={"A": 19}))
+        self.calcul = M.Affichage([], dict(actif=1, taux=15, base=M.BASE_PRIX, arrondi=0.5))
+        self.calcul.couts = {"A": 22.376}
+        self.enterContext(patch.object(D.marge, "Affichage", return_value=self.calcul))
+        self.sync = D.SynchroniseItemDiscount([self.serveur])
+
+    def tearDown(self):
+        self.api.get.assert_not_called()
+        self.f.db.commit.assert_not_called()
+
+    def test_apercu_sans_ecriture_ni_initialisation_http(self):
+        self.f.db.has_column.return_value = False
+        p, = D.preparer_remises(self.serveur)
+        self.assertIn("NULL AS empreinte", self.f.db.sql.call_args.args[0])
+        self.assertEqual(p["endpoint"], "products/10/variations/20")
+        d = p["payload"]
+        self.assertNotIn("regular_price", d)
+        self.assertEqual(d["tiered_pricing_fixed_rules"], {"10": 31.35})
+        self.assertEqual(d["meta_data"][0]["value"], {"10": "31.35"})
+        self.assertEqual(d["sale_price"], "32.00")
+        self.assertEqual(d["date_on_sale_from_gmt"], "2026-12-01T00:00:00")
+        self.assertEqual(d["date_on_sale_to_gmt"], "2026-12-31T23:59:59")
+        self.client.assert_not_called()
+        self.f.db.set_value.assert_not_called()
+
+    def test_cout_seul_change_une_seule_ecriture_puis_silence(self):
+        a, = self.sync.run()
+        self.article.empreinte = a["empreinte"]
+        self.f.db.set_value.assert_called_once_with(D.LIEN, "l1", D.EMPREINTE, a["empreinte"], update_modified=False)
+        self.calcul.couts["A"] = 22.381
+        self.assertEqual(self.sync.run()[0]["statut"], "identique")
+        self.api.put.assert_called_once()
+        self.client.assert_called_once()
+        self.calcul.couts["A"] = 24
+        b, = self.sync.run()
+        self.assertNotEqual(b["empreinte"], a["empreinte"])
+        self.assertEqual(self.api.put.call_count, 2)
+        d = self.api.put.call_args.args[1]
+        self.assertEqual(d["sale_price"], "")
+        self.assertIsNone(d["date_on_sale_to_gmt"])
+        self.assertIsNone(d["date_on_sale_from_gmt"])
+        self.assertEqual(d["tiered_pricing_fixed_rules"], {})
+        self.assertEqual(d["meta_data"][0]["value"], {})
+        self.assertNotIn("regular_price", d)
+        self.article.empreinte = b["empreinte"]
+        self.assertEqual(self.sync.run()[0]["statut"], "identique")
+        self.calcul.couts["A"] = 20
+        self.assertEqual(self.sync.run()[0]["payload"]["tiered_pricing_fixed_rules"], {"10": 31.35, "30": 29.7, "70": 28.05})
+
+    def test_echec_http_et_faux_succes_ne_valident_pas_empreinte(self):
+        self.api.put.return_value.status_code = 403
+        self.assertEqual(self.sync.run()[0]["statut"], "erreur")
+        self.api.put.return_value.status_code = 200
+        self.api.put.return_value.json.return_value = {"id": 21}
+        self.assertEqual(self.sync.run()[0]["statut"], "erreur")
+        self.api.put.side_effect = TimeoutError
+        self.assertEqual(self.sync.run()[0]["statut"], "erreur")
+        self.f.db.set_value.assert_not_called()
+        self.assertEqual(self.f.log_error.call_count, 3)
+
+    def test_seuil_commun_repli_sur_remise_montrable_et_arrondi_du_site(self):
+        self.regles["A"] = [dict(min_qty=10, pct=10), dict(min_qty=10, pct=5), dict(min_qty=1, pct=10)]
+        d = self.sync.run()[0]["payload"]
+        self.assertEqual(d["tiered_pricing_fixed_rules"], {"10": 31.35})
+        self.assertEqual(d["sale_price"], "")
+        # 31,324 est suffisant pour 22,373 HT (seuil 31,3222), mais 31,32 envoyé ne l'est pas.
+        self.calcul.couts["A"] = 22.373
+        self.regles["A"] = [dict(min_qty=1, montant=1.676)]
+        self.assertEqual(self.sync.run()[0]["payload"]["sale_price"], "")
+
+    def test_marge_inactive_ou_cout_inconnu(self):
+        for actif, cout in [(0, 40), (1, 0)]:
+            self.calcul.r["actif"] = actif
+            self.calcul.couts["A"] = cout
+            self.assertEqual(len(self.sync.run()[0]["payload"]["tiered_pricing_fixed_rules"]), 3)
+
+    def test_suppression_derniere_regle_et_article_jamais_gere(self):
+        self.regles.clear()
+        self.assertEqual(self.sync.run(), [])
+        self.client.assert_not_called()
+        self.article.empreinte = "avant"
+        self.article.variant_of = None
+        plan, = self.sync.run()
+        self.assertEqual(plan["payload"]["sale_price"], "")
+        self.api.put.assert_called_once_with("products/20", plan["payload"])
+
+    def test_promotion_visible_sur_fiche_et_pas_de_tag_si_tout_est_masque(self):
+        def promotion():
+            return D.sync_single_item_discount(woocommerce_server="site", item_code="A")["promotion"]
+        self.assertTrue(promotion())
+        self.calcul.couts["A"] = 30
+        self.assertFalse(promotion())
+
+    def test_serveur_desactive_ou_parent_manquant(self):
+        self.serveur.enable_discount_sync = 0
+        self.assertFalse(self.sync.run())
+        self.serveur.enable_discount_sync = 1
+        self.article.id_modele = ""
+        self.assertEqual(self.sync.run()[0]["statut"], "lien_incomplet")
+        self.client.assert_not_called()
+
+    def test_branchements(self):
+        self.assertIn(D.__name__ + ".run_item_discount_sync_in_background", hooks.scheduler_events["cron"]["15 3 * * *"])
+        self.assertEqual(hooks.doc_events["Pricing Rule"]["on_update"],
+                         D.__name__ + ".update_item_discount_for_woocommerce_from_hook")
+        D.update_item_discount_for_woocommerce_from_hook(frappe._dict(doctype="Pricing Rule", name="R"))
+        self.assertTrue(self.f.enqueue.call_args.kwargs["enqueue_after_commit"])
+        self.assertEqual(self.f.enqueue.call_args.kwargs["pricing_rule_name"], "R")
