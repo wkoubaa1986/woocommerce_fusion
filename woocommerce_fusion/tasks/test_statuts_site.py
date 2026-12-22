@@ -127,5 +127,40 @@ class TestStatutVoulu(unittest.TestCase):
 		self.assertIsNone(self.statut("To Deliver and Bill"))
 
 
+
+class TestPaiementEnLigne(unittest.TestCase):
+	"""ClicToPay (22/12/2026) : pas de commande ERPNext tant que le paiement par carte n'est pas confirmé."""
+
+	def test_carte_en_attente_de_paiement_non_creee(self):
+		self.assertTrue(S.a_ne_pas_creer("pending", "clictopay"))
+
+	def test_carte_payee_creee(self):
+		self.assertFalse(S.a_ne_pas_creer("processing", "clictopay"))
+		self.assertFalse(S.a_ne_pas_creer("completed", "clictopay"))
+
+	def test_paiement_a_la_livraison_inchange(self):
+		# Une commande « pending » payée à la livraison (ou sans moyen connu) se crée comme avant.
+		self.assertFalse(S.a_ne_pas_creer("pending", "cod"))
+		self.assertFalse(S.a_ne_pas_creer("pending", None))
+		self.assertFalse(S.a_ne_pas_creer("pending", ""))
+		self.assertFalse(S.a_ne_pas_creer("processing", "cod"))
+
+	def test_statuts_terminaux_toujours_ignores(self):
+		for statut in ("cancelled", "trash", "failed", "refunded", "non-recu"):
+			self.assertTrue(S.a_ne_pas_creer(statut, "cod"), statut)
+			self.assertTrue(S.a_ne_pas_creer(statut, "clictopay"), statut)
+
+	def test_le_flux_ne_cree_pas_la_commande_carte_en_attente(self):
+		sync = S.SynchroniseSalesOrder.__new__(S.SynchroniseSalesOrder)
+		sync.sales_order = None
+		sync.woocommerce_order = frappe._dict(status="pending", payment_method="clictopay")
+		sync.create_sales_order = MagicMock()
+		sync.sync_wc_order_with_erpnext_order()
+		sync.create_sales_order.assert_not_called()
+		sync.woocommerce_order = frappe._dict(status="processing", payment_method="clictopay")
+		sync.sync_wc_order_with_erpnext_order()
+		sync.create_sales_order.assert_called_once()
+
+
 if __name__ == "__main__":
 	unittest.main()

@@ -104,6 +104,22 @@ def run_sales_order_sync(
 # annulées, corbeille, échouées, remboursées, non reçues (partagé avec la réconciliation).
 SKIP_CREATE_STATUSES = {"cancelled", "trash", "failed", "refunded", "non-recu"}
 
+# Paiement en ligne (ClicToPay, 22/12/2026) : la commande du site naît « pending » et le reste tant que le
+# client n'a pas payé ; le site ne la passe en « processing » qu'après avoir vérifié le paiement auprès de
+# ClicToPay. Un paiement abandonné finit « failed » ou « cancelled ». Créer la commande ERPNext dès « pending »
+# laisserait un brouillon pour chaque carte abandonnée : elle entre quand elle est payée (le changement de
+# statut la fait remonter, et le filet quotidien la rattrape sinon).
+MOYENS_PAYES_EN_LIGNE = {"clictopay"}
+STATUTS_AVANT_PAIEMENT = {"pending"}
+
+
+def a_ne_pas_creer(statut, moyen_de_paiement=None) -> bool:
+	"""Une commande du site ABSENTE d'ERPNext qu'il ne faut pas y créer : statut terminal, ou paiement en
+	ligne pas encore confirmé. Pur."""
+	if statut in SKIP_CREATE_STATUSES:
+		return True
+	return statut in STATUTS_AVANT_PAIEMENT and (moyen_de_paiement or "") in MOYENS_PAYES_EN_LIGNE
+
 
 def reconcile_missing_woocommerce_orders(jours: int = 7):
 	"""Filet de sécurité quotidien : toute commande Woo récente ABSENTE
@@ -120,7 +136,7 @@ def reconcile_missing_woocommerce_orders(jours: int = 7):
 	depuis = add_to_date(now(), days=-jours)
 	for wc_order in get_list_of_wc_orders(date_time_from=depuis):
 		try:
-			if wc_order.status in SKIP_CREATE_STATUSES:
+			if a_ne_pas_creer(wc_order.status, wc_order.get("payment_method")):
 				continue
 			if frappe.db.exists("Sales Order", {
 				"woocommerce_id": wc_order.id,
@@ -348,7 +364,8 @@ class SynchroniseSalesOrder(SynchroniseWooCommerce):
 		elif self.woocommerce_order and not self.sales_order:
 			# Do not recreate Sales Orders for terminal WC statuses — these were intentionally
 			# deleted or never worth importing (cancelled, trashed, failed, refunded).
-			if self.woocommerce_order.status in SKIP_CREATE_STATUSES:
+			# Ni pour une commande à payer en ligne dont le paiement n'est pas encore confirmé (ClicToPay).
+			if a_ne_pas_creer(self.woocommerce_order.status, self.woocommerce_order.get("payment_method")):
 				return
 			# create missing order in ERPNext
 			self.create_sales_order(self.woocommerce_order)
