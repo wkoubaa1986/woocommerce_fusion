@@ -259,6 +259,120 @@ class TestRetouche(unittest.TestCase):
 			self.assertEqual(C._gemini_edit_image_bytes(None, b""), b"x")
 
 
+def _produit_sur_fond(fond, taille=(300, 400)) -> bytes:
+	"""Un produit bleu au milieu d'un fond uni."""
+	image = Image.new("RGB", taille, fond)
+	image.paste(Image.new("RGB", (taille[0] // 3, taille[1] * 3 // 4), (20, 60, 180)), (taille[0] // 3, taille[1] // 8))
+	tampon = io.BytesIO()
+	image.save(tampon, "PNG")
+	return tampon.getvalue()
+
+
+class TestPhotoPriseDansUnDecor(unittest.TestCase):
+	"""23/12/2026, FRP-1665 : en 2K le modèle brouille le décor au lieu de l'effacer ; en 1K la retouche est propre."""
+
+	def _taille_demandee(self, octets):
+		client = mock.Mock()
+		client.models.generate_content.return_value = _Reponse(_image())
+		_o, ok, _r, _j = C._retouche_pure(client, "modele", "demande", octets)
+		self.assertTrue(ok)
+		return client.models.generate_content.call_args.kwargs["config"].image_config.image_size
+
+	def test_fond_deja_blanc(self):
+		self.assertTrue(C.fond_deja_blanc(Image.open(io.BytesIO(_produit_sur_fond((255, 255, 255))))))
+		self.assertTrue(C.fond_deja_blanc(Image.open(io.BytesIO(_produit_sur_fond((244, 244, 240))))))     # blanc cassé d'un JPEG
+		self.assertFalse(C.fond_deja_blanc(Image.open(io.BytesIO(_produit_sur_fond((190, 185, 170))))))    # carrelage, mur
+		self.assertFalse(C.fond_deja_blanc(Image.open(io.BytesIO(_image((20, 60, 180))))))                 # produit plein cadre
+
+	def test_un_decor_a_effacer_part_en_1k(self):
+		self.assertEqual(self._taille_demandee(_produit_sur_fond((190, 185, 170))), "1K")
+
+	def test_un_fond_deja_blanc_garde_la_2k(self):
+		self.assertEqual(self._taille_demandee(_produit_sur_fond((255, 255, 255))), "2K")
+
+	def test_la_sortie_reste_un_carre_de_2000(self):
+		client = mock.Mock()
+		client.models.generate_content.return_value = _Reponse(_image(taille=(1024, 1024)))
+		octets, _ok, _r, _j = C._retouche_pure(client, "modele", "demande", _produit_sur_fond((190, 185, 170)))
+		self.assertEqual(Image.open(io.BytesIO(octets)).size, (2000, 2000))
+
+
+class TestRetraitDuSite(unittest.TestCase):
+	"""23/12/2026 : la photo de FRP-1665 changée, sa case « Sync avec WooCommerce » décochée par la fiche, et la
+	synchronisation suivante a SUPPRIMÉ le produit du site sans rien dire."""
+
+	def test_sens_de_l_envoi(self):
+		self.assertEqual(S.sens_de_l_envoi(True, True, ["6507"]), "envoyer")
+		self.assertEqual(S.sens_de_l_envoi(True, True, []), "envoyer")              # première mise en ligne
+		self.assertEqual(S.sens_de_l_envoi(False, True, ["6507"]), "retirer")
+		self.assertEqual(S.sens_de_l_envoi(True, False, ["6507"]), "retirer")       # groupe plus synchronisé
+		self.assertEqual(S.sens_de_l_envoi(False, True, []), "rien")
+
+	def _lancer(self, sens, **arguments):
+		with mock.patch.object(S, "_article", return_value={}), mock.patch.object(S, "_a_un_site", return_value=True), \
+				mock.patch.object(S, "_occupe", return_value=None), mock.patch.object(S, "_jeter_les_propositions"), \
+				mock.patch.object(S, "_envoi", return_value=(sens, ["6507"] if sens == "retirer" else [], True)), \
+				mock.patch.object(S, "_mettre_en_file", return_value={"etat": "attente"}) as file, \
+				mock.patch.object(S.frappe, "throw", side_effect=RuntimeError) as refus:
+			try:
+				return S.lancer("FRP-1665", **arguments), file, refus
+			except RuntimeError:
+				return None, file, refus
+
+	def test_un_retrait_attend_la_confirmation(self):
+		reponse, file, _refus = self._lancer("retirer")
+		self.assertEqual(reponse["confirmer_retrait"], 1)
+		self.assertEqual(reponse["produits"], ["6507"])
+		file.assert_not_called()
+
+	def test_un_retrait_confirme_part(self):
+		reponse, file, _refus = self._lancer("retirer", retirer=1)
+		self.assertEqual(reponse, {"etat": "attente"})
+		file.assert_called_once()
+
+	def test_un_envoi_part_sans_question(self):
+		reponse, file, _refus = self._lancer("envoyer")
+		self.assertEqual(reponse, {"etat": "attente"})
+		file.assert_called_once()
+
+	def test_rien_a_faire_est_dit(self):
+		reponse, file, refus = self._lancer("rien")
+		self.assertIsNone(reponse)
+		file.assert_not_called()
+		self.assertIn("Cochez la case", refus.call_args.args[0])
+
+	def test_les_images_ne_retirent_jamais_un_produit(self):
+		with mock.patch.object(S, "_envoi", return_value=("retirer", ["6507"], True)), mock.patch.object(S, "avertir") as avertir, \
+				mock.patch("woocommerce_fusion.tasks.sync_items.run_item_sync") as synchro:
+			S._envoyer_apres_les_images("FRP-1665")
+		synchro.assert_not_called()
+		self.assertIn("rien n’est parti sur le site", avertir.call_args.args[0])
+
+	def test_les_images_partent_quand_l_article_est_coche(self):
+		with mock.patch.object(S, "_envoi", return_value=("envoyer", ["6507"], True)), \
+				mock.patch("woocommerce_fusion.tasks.sync_items.run_item_sync") as synchro:
+			S._envoyer_apres_les_images("FRP-1665")
+		synchro.assert_called_once_with(item_code="FRP-1665")
+
+	def test_plus_aucune_synchronisation_directe_apres_les_images(self):
+		import inspect
+		for fonction in (S.executer_validation, S.executer_restauration):
+			source = inspect.getsource(fonction)
+			self.assertIn("_envoyer_apres_les_images(item_code)", source)
+			self.assertNotIn("run_item_sync", source)
+		self.assertIn('_envoi(item_code)[0] != "envoyer"', inspect.getsource(S.enregistrer_images))
+
+	def test_la_fiche_demande_la_confirmation(self):
+		with open(os.path.join(RACINE, "public", "js", "stock", "item.js"), encoding="utf-8") as f:
+			js = f.read()
+		self.assertIn("e.confirmer_retrait", js)
+		self.assertIn("() => this.lancer(frm, 1)", js)
+
+	def test_le_bandeau_dit_le_retrait(self):
+		with open(os.path.join(RACINE, "tasks", "sync_items.py"), encoding="utf-8") as f:
+			self.assertIn('suivi.noter("produit n° %s supprimé du site', f.read())
+
+
 class TestSuppressionDesAnciennesImages(unittest.TestCase):
 	"""L'appelant passe une LISTE : `.keys()` levait, et rien n'était jamais supprimé du site."""
 

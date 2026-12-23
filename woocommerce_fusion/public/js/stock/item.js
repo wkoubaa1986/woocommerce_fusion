@@ -279,9 +279,24 @@ const wcf_synchro = {
 		else suite();
 	},
 
-	lancer(frm) {
-		this.enregistrer_puis(frm, () => frappe.call({ method: this.METHODE + "lancer", args: { item_code: frm.doc.name } })
-			.then((r) => this.parti(frm, r.message)));
+	/**
+	 * Un article qui n'est plus coché « Sync avec WooCommerce » : la synchronisation SUPPRIME son produit du site. Elle
+	 * ne part qu'après une confirmation qui le dit (23/12/2026 : FRP-1665 supprimé du site sans un mot, la case ayant
+	 * été décochée par le changement de photo).
+	 */
+	lancer(frm, retirer) {
+		this.enregistrer_puis(frm, () => frappe.call({ method: this.METHODE + "lancer", args: { item_code: frm.doc.name, retirer: retirer ? 1 : 0 } })
+			.then((r) => {
+				const e = r.message || {};
+				if (!e.confirmer_retrait) return this.parti(frm, e);
+				const esc = frappe.utils.escape_html;
+				frappe.confirm(
+					`<b>${__("Cette synchronisation va SUPPRIMER le produit du site.")}</b><br><br>`
+					+ `${__("Raison")} : ${esc(e.cause || "")}.<br>`
+					+ `${__("Produit du site")} : n° ${esc((e.produits || []).join(", "))} — ${__("suppression définitive (page, avis, lien avec les commandes du site)")}.<br><br>`
+					+ `${__("Pour seulement mettre le produit à jour : « Non », cochez « Sync avec WooCommerce », enregistrez, puis relancez.")}`,
+					() => this.lancer(frm, 1));
+			}));
 	},
 
 	/**
@@ -435,7 +450,9 @@ const wcf_synchro = {
 					}).then((r2) => {
 						const e = r2.message || {};
 						if (e.enregistre) {
-							frappe.show_alert({ message: __("Ordre des images enregistré."), indicator: "green" }, 5);
+							frappe.show_alert(e.non_envoye
+								? { message: __("Ordre des images enregistré. Rien n’est parti sur le site : l’article n’est pas coché « Sync avec WooCommerce »."), indicator: "orange" }
+								: { message: __("Ordre des images enregistré."), indicator: "green" }, e.non_envoye ? 10 : 5);
 							frm.reload_doc();
 						} else this.parti(frm, e);
 					}));

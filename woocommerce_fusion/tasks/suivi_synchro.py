@@ -200,6 +200,39 @@ def _a_un_site(item_code: str) -> bool:
     return bool(frappe.db.exists("Item WooCommerce Server", {"parent": item_code, "parenttype": "Item"}))
 
 
+def sens_de_l_envoi(coche: bool, groupe_synchronise: bool, produits_lies: list) -> str:
+    """Ce que la synchronisation ferait de l'article sur le site. Fonction pure.
+
+    « envoyer » : la fiche part sur le site ; « retirer » : la case « Sync avec WooCommerce » (ou la synchronisation de
+    son groupe) est éteinte alors que l'article a encore un produit sur le site — la synchronisation SUPPRIME ce
+    produit ; « rien » : case éteinte et aucun produit, la synchronisation ne ferait rien du tout."""
+    if coche and groupe_synchronise:
+        return "envoyer"
+    return "retirer" if produits_lies else "rien"
+
+
+def _envoi(item_code: str) -> tuple:
+    """(sens, numéros des produits du site, le groupe est-il synchronisé) pour l'article ENREGISTRÉ."""
+    coche, groupe = frappe.db.get_value("Item", item_code, ["custom_sync_avec_woocommerce", "item_group"]) or (0, None)
+    groupe_ok = bool(cint(frappe.db.get_value("Item Group", groupe, "custom_enable_sync"))) if groupe else False
+    produits = [str(n) for n in frappe.get_all("Item WooCommerce Server", filters={"parent": item_code, "parenttype": "Item"},
+                                               pluck="woocommerce_id") if n]
+    return sens_de_l_envoi(bool(cint(coche)), groupe_ok, produits), produits, groupe_ok
+
+
+def _envoyer_apres_les_images(item_code: str) -> None:
+    """Après un travail sur les images, l'article part sur le site — jamais pour l'en RETIRER.
+
+    23/12/2026, FRP-1665 : changer la photo avait décoché « Sync avec WooCommerce » ; la synchronisation qui a suivi a
+    supprimé le produit du site sans rien dire. Un retrait ne se fait plus que par le bouton de synchronisation,
+    après confirmation (`lancer`)."""
+    if _envoi(item_code)[0] != "envoyer":
+        avertir("L’article n’est pas coché « Sync avec WooCommerce » : les images sont enregistrées, rien n’est parti sur le site.")
+        return
+    from woocommerce_fusion.tasks.sync_items import run_item_sync
+    run_item_sync(item_code=item_code)
+
+
 def _mettre_en_file(item_code: str, genre: str, prevues: list, methode: str, en_plus: dict | None = None, **arguments) -> dict:
     maintenant = str(now_datetime())
     nouvel = _ecrire(dict({"item": item_code, "genre": genre, "etat": "attente", "etape": "attente", "libelle": ETAPES["attente"],
@@ -227,14 +260,26 @@ def _jeter_les_propositions(item_code: str) -> None:
 
 
 @frappe.whitelist()
-def lancer(item_code: str) -> dict:
-    """Met la synchronisation de l'article dans la file et rend la main tout de suite."""
+def lancer(item_code: str, retirer: int | str = 0) -> dict:
+    """Met la synchronisation de l'article dans la file et rend la main tout de suite.
+
+    Un article qui n'est plus coché « Sync avec WooCommerce » : la synchronisation SUPPRIMERAIT son produit du site.
+    Elle ne part alors qu'avec `retirer` (la fiche demande la confirmation) ; sans produit sur le site, elle ne ferait
+    rien : on le dit au lieu d'afficher « terminée »."""
     item = _article(item_code)
     if not _a_un_site(item_code):
         frappe.throw(_("Aucun site WooCommerce n’est défini sur l’article {0}.").format(item_code))
     occupe = _occupe(item_code)
     if occupe:
         return occupe
+    sens, produits, groupe_ok = _envoi(item_code)
+    cause = (_("la case « Sync avec WooCommerce » de l’article n’est pas cochée") if groupe_ok
+             else _("la synchronisation de son groupe d’articles est désactivée"))
+    if sens == "rien":
+        frappe.throw(_("Rien ne partirait sur le site : {0}. Cochez la case, enregistrez, puis relancez la synchronisation.").format(cause)
+                     if groupe_ok else _("Rien ne partirait sur le site : {0}.").format(cause))
+    if sens == "retirer" and not cint(retirer):
+        return {"item": item_code, "confirmer_retrait": 1, "produits": produits, "cause": cause}
     _jeter_les_propositions(item_code)
     return _mettre_en_file(item_code, "synchro", etapes_prevues(item), "executer")
 
@@ -364,6 +409,8 @@ def enregistrer_images(item_code: str, ordre, hors_site=None, synchroniser: int 
     hors_site = frappe.parse_json(hors_site) if isinstance(hors_site, str) else list(hors_site or [])
     resultat = enregistrer_rangement(item_code, ordre, hors_site)
     if cint(synchroniser) and _a_un_site(item_code):
+        if _envoi(item_code)[0] != "envoyer":        # ranger des images ne retire jamais un produit du site
+            return dict(resultat, enregistre=1, non_envoye=1)
         _jeter_les_propositions(item_code)
         return _mettre_en_file(item_code, "synchro", etapes_prevues(item), "executer")
     return dict(resultat, enregistre=1)
@@ -430,12 +477,11 @@ def executer_composition(item_code: str, sources: list, consigne: str = "") -> N
 
 def executer_validation(item_code: str, propositions: list, gardees: list, synchroniser: int = 1) -> None:
     from woocommerce_fusion.integrations.content_enrichment import appliquer_retouches
-    from woocommerce_fusion.tasks.sync_items import run_item_sync
 
     def travail():
         appliquer_retouches(item_code, propositions, gardees)
         if cint(synchroniser):
-            run_item_sync(item_code=item_code)
+            _envoyer_apres_les_images(item_code)
         return {"propositions": []}
 
     _travailler(item_code, travail)
@@ -443,11 +489,10 @@ def executer_validation(item_code: str, propositions: list, gardees: list, synch
 
 def executer_restauration(item_code: str, fichiers: list, synchroniser: int = 1) -> None:
     from woocommerce_fusion.integrations.content_enrichment import restaurer_images
-    from woocommerce_fusion.tasks.sync_items import run_item_sync
 
     def travail():
         restaurer_images(item_code, fichiers)
         if cint(synchroniser):
-            run_item_sync(item_code=item_code)
+            _envoyer_apres_les_images(item_code)
 
     _travailler(item_code, travail)

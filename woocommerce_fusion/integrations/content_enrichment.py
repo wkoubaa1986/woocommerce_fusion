@@ -2344,12 +2344,36 @@ Do not return any text."""
 # Haute définition demandée au modèle (2000 px de côté à la sortie) ; si le modèle réglé refuse ces options, la
 # retouche est retentée sans elles.
 IMAGE_SORTIE = {"aspect_ratio": "1:1", "image_size": "2K"}
+# Une photo prise dans un DÉCOR (magasin, atelier) : en 2K le modèle n'efface pas le décor, il le brouille — produit
+# flou, objets voisins en fantômes (FRP-1665, 23/12/2026 : 6 essais sur 6 ratés en 2K, tous modèles confondus, et
+# propres en 1K). Le fond à effacer part donc en 1K ; l'image déjà sur fond blanc garde la 2K, qui la rend plus nette.
+IMAGE_SORTIE_DECOR = {"aspect_ratio": "1:1", "image_size": "1K"}
+FOND_BLANC_SEUIL = 235       # un pixel du bord est « blanc » quand ses trois composantes dépassent ce niveau
+FOND_BLANC_PART = 0.9        # part du bord qui doit être blanche pour dire que le fond l'est déjà
 
 
-def _config_retouche():
+def fond_deja_blanc(image) -> bool:
+    """Le pourtour de l'image (3 % de chaque côté) est-il déjà blanc ? Pure.
+
+    C'est ce qui sépare un visuel de catalogue d'une photo prise dans un décor."""
+    im = image.convert("RGB")
+    im.thumbnail((200, 200))
+    largeur, hauteur = im.size
+    bord = max(1, int(round(min(largeur, hauteur) * 0.03)))
+    pixels = im.load()
+    total = blancs = 0
+    for y in range(hauteur):
+        for x in range(largeur):
+            if x < bord or y < bord or x >= largeur - bord or y >= hauteur - bord:
+                total += 1
+                blancs += all(c >= FOND_BLANC_SEUIL for c in pixels[x, y])
+    return bool(total) and blancs / total >= FOND_BLANC_PART
+
+
+def _config_retouche(sortie: dict | None = None):
     try:
         return genai_types.GenerateContentConfig(
-            response_modalities=["IMAGE"], image_config=genai_types.ImageConfig(**IMAGE_SORTIE))
+            response_modalities=["IMAGE"], image_config=genai_types.ImageConfig(**(sortie or IMAGE_SORTIE)))
     except Exception:
         return None            # bibliothèque trop ancienne pour ces options : appel simple
 
@@ -2413,7 +2437,7 @@ def _retouche_pure(client, modele: str, demande: str, img_bytes: bytes) -> tuple
     base_im = Image.open(io.BytesIO(img_bytes)).convert("RGB")
     journal = []            # [(titre, texte)] : écrit dans le journal des erreurs par l'appelant
     derniere = None
-    essais = [c for c in (_config_retouche(), None)]
+    essais = [c for c in (_config_retouche(IMAGE_SORTIE if fond_deja_blanc(base_im) else IMAGE_SORTIE_DECOR), None)]
     if essais[0] is None:
         essais = [None]
     for config in essais:

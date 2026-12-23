@@ -922,6 +922,7 @@ class SynchroniseItem(SynchroniseWooCommerce):
 						item.flags.ignore_mandatory = True
 						item.save()
 						break
+				suivi.noter("produit n° %s supprimé du site (article non coché « Sync avec WooCommerce »)" % wc_id)
 
 			except Exception as e:
 				frappe.log_error("WooCommerce Product Deletion Error", frappe.get_traceback())
