@@ -118,6 +118,45 @@ class TestStatutVoulu(unittest.TestCase):
 		self.assertEqual(WC_ORDER_STATUS_MAPPING["Not Received"], "non-recu")
 		self.assertIn("non-recu", S.SKIP_CREATE_STATUSES)  # jamais recréée depuis le site
 
+	def test_tout_statut_envoye_est_accepte_par_le_document_du_site(self):
+		"""23/12/2026 : « non-recu » manquait dans la liste de « WooCommerce Order » — chaque envoi échouait à
+		l'enregistrement (« Status cannot be "non-recu" ») et la commande gardait son ancien statut sur le site."""
+		import json
+		import os
+
+		from woocommerce_fusion.woocommerce.doctype.woocommerce_order import woocommerce_order as W
+
+		with open(os.path.join(os.path.dirname(W.__file__), "woocommerce_order.json"), encoding="utf-8") as f:
+			champ = next(c for c in json.load(f)["fields"] if c["fieldname"] == "status")
+		acceptes = champ["options"].split("\n")
+		self.assertEqual([s for s in W.WC_ORDER_STATUS_MAPPING.values() if s not in acceptes], [])
+
+	def test_le_rattrapage_ne_prend_que_les_non_recues_des_sites_actifs(self):
+		from woocommerce_fusion.patches.v1 import renvoyer_commandes_non_recues as P
+
+		def get_all(doctype, **k):
+			if doctype == "WooCommerce Server":
+				return [frappe._dict(name="aquaworldservicing.com")]
+			self.assertEqual(k["filters"]["woocommerce_status"], "Not Received")
+			self.assertEqual(k["filters"]["docstatus"], 1)
+			return ["WEB1-008777", "WEB1-008810"]
+
+		with patch.object(P.frappe, "get_all", side_effect=get_all), patch.object(P.frappe, "enqueue") as file:
+			P.execute()
+		self.assertEqual([a.kwargs["sales_order_name"] for a in file.call_args_list], ["WEB1-008777", "WEB1-008810"])
+		self.assertTrue(all(a.kwargs["enqueue_after_commit"] and a.kwargs["deduplicate"] for a in file.call_args_list))
+		with patch.object(P.frappe, "get_all", return_value=[]), patch.object(P.frappe, "enqueue") as file:
+			P.execute()                                       # synchro éteinte (le dev) : rien
+		file.assert_not_called()
+
+	def test_le_rattrapage_passe_apres_la_mise_a_jour_des_types(self):
+		import os
+
+		chemin = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "patches.txt")
+		with open(chemin, encoding="utf-8") as f:
+			texte = f.read()
+		self.assertIn("renvoyer_commandes_non_recues", texte.split("[post_model_sync]")[1])
+
 	def test_fermee_partiellement_livree_inchangee(self):
 		self.assertIsNone(self.statut("Closed", 60))
 

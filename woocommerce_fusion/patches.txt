@@ -1,3 +1,4 @@
+[pre_model_sync]
 woocommerce_fusion.patches.v0.update_woocommerce_email_ids
 woocommerce_fusion.patches.v0.update_sales_order_woocommerce_payment_method_field #2023-11-08
 woocommerce_fusion.patches.v0.change_woocommerce_site_to_link_field
@@ -10,3 +11,7 @@ woocommerce_fusion.patches.v1.deduplicate_item_woocommerce_links
 woocommerce_fusion.patches.v1.recreer_produits_tuy_debranches
 woocommerce_fusion.patches.v1.reglages_ia_modeles_par_etape
 woocommerce_fusion.patches.v1.annuler_commande_essai_8789
+
+[post_model_sync]
+# après la mise à jour des types de document : le statut « non-recu » doit être dans la liste de « WooCommerce Order »
+woocommerce_fusion.patches.v1.renvoyer_commandes_non_recues
