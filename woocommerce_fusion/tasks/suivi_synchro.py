@@ -187,8 +187,31 @@ def etat(item_code: str) -> dict | None:
     return e
 
 
-def _article(item_code: str) -> dict:
-    frappe.has_permission("Item", "write", item_code, throw=True)
+ROLE_PARTENAIRE = "Partenaire"        # le compte d'un partenaire (Economiq) : il voit les articles, pas plus
+
+
+def peut_gerer_les_images(item_code: str, user: str | None = None) -> bool:
+    """Retirer, retoucher, composer ou ranger les images d'un article : tout utilisateur du bureau qui voit l'article
+    (décision de Wassim du 24/12/2026 : « n'importe quel utilisateur a le droit »). Le droit de MODIFIER l'article n'est
+    plus exigé, ni celui sur les fiches Fichier, que le site réserve à qui a téléversé le fichier : Hedi ne pouvait pas
+    retirer de FRP-1465 une photo déposée par un autre. Un compte du portail (client) ou un visiteur : jamais.
+    Le compte d'un partenaire (rôle « Partenaire », Economiq) non plus : « mes utilisateurs ont accès, Economiq n'a pas
+    le droit ». Qui a déjà le droit de modifier l'article le garde, quel que soit son rôle."""
+    user = user or frappe.session.user
+    if not user or user == "Guest":
+        return False
+    if frappe.has_permission("Item", "write", item_code, user=user):
+        return True
+    if frappe.db.get_value("User", user, "user_type") != "System User" or ROLE_PARTENAIRE in frappe.get_roles(user):
+        return False
+    return bool(frappe.has_permission("Item", "read", item_code, user=user))
+
+
+def _article(item_code: str, images: bool = False) -> dict:
+    """`images` : l'appel ne touche qu'aux images de l'article (voir `peut_gerer_les_images`) ; sinon il faut le droit
+    de modifier l'article (synchronisation avec le site)."""
+    if not (images and peut_gerer_les_images(item_code)):
+        frappe.has_permission("Item", "write", item_code, throw=True)
     item = frappe.db.get_value("Item", item_code, ["name", "variant_of", "custom_generate_classification", "custom_generate_tag",
                                                    "custom_generate_seo"], as_dict=True)
     if not item:
@@ -307,7 +330,7 @@ def lancer_retouche(item_code: str, fichiers, consignes=None, synchroniser: int 
     """Retouche manuelle, premier temps : les images choisies repassent à l'IA (traitées ou non), chacune avec SA
     consigne (`consignes` = {nom du fichier: texte}, facultatif). Rien n'est remplacé : le résultat attend sa
     validation (`valider_retouches`)."""
-    _article(item_code)
+    _article(item_code, images=True)
     fichiers = _images_choisies(item_code, fichiers)
     consignes = frappe.parse_json(consignes) if isinstance(consignes, str) else dict(consignes or {})
     consignes = {f: str(consignes.get(f) or "").strip() for f in fichiers if str(consignes.get(f) or "").strip()}
@@ -327,7 +350,7 @@ def lancer_retouche(item_code: str, fichiers, consignes=None, synchroniser: int 
 def valider_retouches(item_code: str, gardees=None) -> dict:
     """Retouche manuelle, second temps : `gardees` = les images (nom de l'ANCIEN fichier) dont on garde la retouche.
     Les autres propositions sont supprimées. Puis l'article part sur le site si c'était demandé au lancement."""
-    item = _article(item_code)
+    item = _article(item_code, images=True)
     actuel = _lire(item_code)
     if not actuel or actuel.get("etat") != A_VALIDER:
         frappe.throw(_("Aucune retouche n’attend de validation pour cet article."))
@@ -355,12 +378,26 @@ def chercher_sources(texte: str | None = None) -> list:
     return chercher_articles_avec_image(texte)
 
 
+def _source_lisible(nom: str) -> bool:
+    """Une photo source : la photo d'un article que l'utilisateur voit, un fichier qu'il a déposé lui-même, ou un
+    fichier que Frappe lui laisse lire. Le droit sur la fiche Fichier ne suffit pas à lui seul : sur ce site il est
+    réservé à qui a téléversé le fichier, et la photo d'un autre article était refusée à tout le monde sauf à lui."""
+    fiche = frappe.db.get_value("File", nom, ["owner", "attached_to_doctype", "attached_to_name"], as_dict=True)
+    if not fiche:
+        return False
+    if fiche.owner == frappe.session.user:
+        return True
+    if fiche.attached_to_doctype == "Item" and fiche.attached_to_name:
+        return peut_gerer_les_images(fiche.attached_to_name)
+    return bool(frappe.has_permission("File", "read", nom))
+
+
 def _sources(sources) -> list:
-    """Les photos sources d'une composition : des fiches Fichier que l'utilisateur a le droit de lire."""
+    """Les photos sources d'une composition : des fiches Fichier que l'utilisateur a le droit d'utiliser."""
     sources = frappe.parse_json(sources) if isinstance(sources, str) else list(sources or [])
     lisibles = []
     for nom in sources:
-        if frappe.db.exists("File", nom) and frappe.has_permission("File", "read", nom):
+        if _source_lisible(nom):
             lisibles.append(nom)
     if not lisibles:
         frappe.throw(_("Ajoutez au moins une photo source."))
@@ -371,7 +408,7 @@ def _sources(sources) -> list:
 def lancer_composition(item_code: str, sources, consigne: str | None = None, synchroniser: int | str = 1) -> dict:
     """« Composer une image » : une image de l'article est composée à partir de photos d'autres articles ou d'images
     déposées (`sources` = noms de fiches Fichier). Le résultat attend sa validation, comme une retouche."""
-    _article(item_code)
+    _article(item_code, images=True)
     sources = _sources(sources)
     occupe = _occupe(item_code)
     if occupe:
@@ -385,7 +422,7 @@ def lancer_composition(item_code: str, sources, consigne: str | None = None, syn
 @frappe.whitelist()
 def restaurer(item_code: str, fichiers, synchroniser: int | str = 1) -> dict:
     """« Revenir à l'image d'avant » pour les images choisies, puis synchronisation si demandée."""
-    item = _article(item_code)
+    item = _article(item_code, images=True)
     fichiers = _images_choisies(item_code, fichiers)
     occupe = _occupe(item_code)
     if occupe:
@@ -400,7 +437,7 @@ def restaurer(item_code: str, fichiers, synchroniser: int | str = 1) -> dict:
 def enregistrer_images(item_code: str, ordre, hors_site=None, synchroniser: int | str = 1) -> dict:
     """Fenêtre « Images : ordre et site » : l'ordre des images (la première devient l'image principale), celles qui
     ne partent pas sur le site, puis la synchronisation de l'article si demandée."""
-    item = _article(item_code)
+    item = _article(item_code, images=True)
     occupe = _occupe(item_code)
     if occupe:
         return occupe
@@ -414,6 +451,40 @@ def enregistrer_images(item_code: str, ordre, hors_site=None, synchroniser: int 
         _jeter_les_propositions(item_code)
         return _mettre_en_file(item_code, "synchro", etapes_prevues(item), "executer")
     return dict(resultat, enregistre=1)
+
+
+# ── le « ✕ » d'une pièce jointe de la fiche article ──────────────────────────
+def _image_principale_apres_retrait(item_code: str, adresse: str) -> None:
+    """L'image retirée était l'image principale de la fiche : elle passe à la première image qui reste, ou à rien.
+    (Le fichier peut rester sur le disque quand un autre article porte la même photo : on ne s'y fie pas.)"""
+    if not adresse or (frappe.db.get_value("Item", item_code, "image") or "").strip() != adresse.strip():
+        return
+    from woocommerce_fusion.integrations.content_enrichment import images_de_l_article
+    restantes = images_de_l_article(item_code)
+    if any(i["file_url"] == adresse for i in restantes):
+        return                    # une fiche Fichier en double porte encore cette photo sur l'article
+    nouvelle = restantes[0] if restantes else None
+    # la date de modification change exprès : une fiche restée ouverte ne peut plus réenregistrer l'ancienne adresse
+    frappe.db.set_value("Item", item_code, "image", nouvelle["file_url"] if nouvelle else "")
+    if nouvelle:
+        frappe.db.set_value("File", nouvelle["name"], "attached_to_field", "image", update_modified=False)
+    frappe.get_doc("Item", item_code).notify_update()        # la fiche ouverte se recharge
+
+
+@frappe.whitelist(methods=["DELETE", "POST"])
+def retirer_piece_jointe() -> None:
+    """Remplace `frappe.desk.form.utils.remove_attach` (le « ✕ » d'une pièce jointe et « Effacer » d'un champ image).
+    Sur un ARTICLE, tout utilisateur de la maison qui voit l'article retire la pièce jointe, même déposée par un autre
+    (pas le compte d'un partenaire).
+    Partout ailleurs, rien ne change : Frappe applique ses droits."""
+    fid = frappe.form_dict.get("fid")
+    fiche = frappe.db.get_value("File", fid, ["attached_to_doctype", "attached_to_name", "file_url", "is_folder"], as_dict=True) if fid else None
+    if not (fiche and fiche.attached_to_doctype == "Item" and fiche.attached_to_name and not fiche.is_folder
+            and peut_gerer_les_images(fiche.attached_to_name)):
+        frappe.delete_doc("File", fid)
+        return
+    frappe.delete_doc("File", fid, ignore_permissions=True)
+    _image_principale_apres_retrait(fiche.attached_to_name, fiche.file_url or "")
 
 
 # ── le travail, dans la file ─────────────────────────────────────────────────

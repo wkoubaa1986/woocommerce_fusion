@@ -213,8 +213,11 @@ before_tests = "woocommerce_fusion.setup.utils.before_tests"
 # Overriding Methods
 # ------------------------------
 #
-# override_whitelisted_methods = {
-# }
+# Le « ✕ » d'une pièce jointe : sur un article, tout utilisateur du bureau qui voit l'article peut la retirer
+# (décision du 24/12/2026) ; ailleurs, la fonction rend la main à Frappe, droits inchangés.
+override_whitelisted_methods = {
+	"frappe.desk.form.utils.remove_attach": "woocommerce_fusion.tasks.suivi_synchro.retirer_piece_jointe",
+}
 #
 # each overriding function accepts a `data` argument;
 # generated from the base implementation of the doctype dashboard,

@@ -688,5 +688,123 @@ class TestComposerDesImagesEnLot(unittest.TestCase):
 		self.assertEqual((page["name"], page["module"], page["standard"]), ("composer-images", "WooCommerce", "Yes"))
 
 
+class TestImagesPourToutUtilisateur(unittest.TestCase):
+	"""Décision du 24/12/2026 : retirer une image d'un article, la retoucher, composer : tout utilisateur du bureau qui
+	voit l'article. Hedi ne pouvait pas retirer de FRP-1465 une photo déposée par un autre (« ✕ » refusé, 403)."""
+
+	def _frappe(self, user="hedi@x", type_compte="System User", lit=True, ecrit=False, roles=("Employee",)):
+		f = mock.MagicMock()
+		f.session.user = user
+		f.get_roles.return_value = list(roles)
+		f.PermissionError = PermissionError
+
+		def has_permission(doctype, ptype="read", doc=None, user=None, throw=False):
+			ok = {"read": lit, "write": ecrit}.get(ptype, False) if doctype == "Item" else False
+			if throw and not ok:
+				raise PermissionError(ptype)
+			return ok
+		f.has_permission.side_effect = has_permission
+		f.db.get_value.side_effect = lambda dt, nom, champs=None, as_dict=False: type_compte if dt == "User" else None
+		return f
+
+	def test_qui_voit_l_article_gere_ses_images(self):
+		with mock.patch.object(S, "frappe", self._frappe()):
+			self.assertTrue(S.peut_gerer_les_images("FRP-1465"))
+		with mock.patch.object(S, "frappe", self._frappe(lit=False)):
+			self.assertFalse(S.peut_gerer_les_images("FRP-1465"))
+
+	def test_jamais_un_client_du_portail_ni_un_visiteur(self):
+		with mock.patch.object(S, "frappe", self._frappe(type_compte="Website User")):
+			self.assertFalse(S.peut_gerer_les_images("FRP-1465"))
+		with mock.patch.object(S, "frappe", self._frappe(user="Guest")):
+			self.assertFalse(S.peut_gerer_les_images("FRP-1465"))
+
+	def test_jamais_le_compte_d_un_partenaire(self):
+		"""« Mes utilisateurs ont accès, Economiq n'a pas le droit » (24/12/2026)."""
+		with mock.patch.object(S, "frappe", self._frappe(user="economiq@x", roles=("Employee", "Partenaire"))):
+			self.assertFalse(S.peut_gerer_les_images("FRP-1465"))
+			with self.assertRaises(PermissionError):
+				S._article("FRP-1465", images=True)
+		# qui peut déjà modifier l'article le peut toujours, quels que soient ses rôles (la direction les a tous)
+		with mock.patch.object(S, "frappe", self._frappe(user="wassim@x", ecrit=True, roles=("System Manager", "Partenaire"))):
+			self.assertTrue(S.peut_gerer_les_images("FRP-1465"))
+
+	def test_la_retouche_n_exige_plus_le_droit_de_modifier_l_article(self):
+		f = self._frappe()
+		f.db.get_value.side_effect = lambda dt, nom, champs=None, as_dict=False: "System User" if dt == "User" else {"name": nom}
+		with mock.patch.object(S, "frappe", f):
+			self.assertEqual(S._article("FRP-1465", images=True), {"name": "FRP-1465"})
+
+	def test_la_synchronisation_avec_le_site_garde_le_droit_de_modifier(self):
+		with mock.patch.object(S, "frappe", self._frappe()):
+			with self.assertRaises(PermissionError):
+				S._article("FRP-1465")
+		with mock.patch.object(S, "frappe", self._frappe(lit=False)):
+			with self.assertRaises(PermissionError):
+				S._article("FRP-1465", images=True)
+
+	def test_les_cinq_appels_d_image_et_eux_seuls(self):
+		import inspect
+		for fonction in (S.lancer_retouche, S.valider_retouches, S.lancer_composition, S.restaurer, S.enregistrer_images):
+			self.assertIn("_article(item_code, images=True)", inspect.getsource(fonction), fonction.__name__)
+		self.assertIn("_article(item_code)", inspect.getsource(S.lancer))
+
+	def test_la_photo_d_un_autre_article_sert_de_source(self):
+		"""Le droit sur la fiche Fichier est réservé à qui l'a téléversée : il ne décide plus."""
+		f = self._frappe()
+		fiches = {"F1": mock.Mock(owner="wassim@x", attached_to_doctype="Item", attached_to_name="FRP-1035"),
+		          "F2": mock.Mock(owner="hedi@x", attached_to_doctype=None, attached_to_name=None),
+		          "F3": mock.Mock(owner="wassim@x", attached_to_doctype="Sales Invoice", attached_to_name="ACC-1")}
+		f.db.get_value.side_effect = lambda dt, nom, champs=None, as_dict=False: "System User" if dt == "User" else fiches.get(nom)
+		f.parse_json.side_effect = lambda x: x
+		with mock.patch.object(S, "frappe", f):
+			self.assertEqual(S._sources(["F1", "F2", "F3", "inconnue"]), ["F1", "F2"])
+
+	def _retirer(self, fiche, type_compte="System User", image="/files/a.jpg", restantes=(), roles=("Employee",)):
+		f = self._frappe(roles=roles)
+		f.form_dict.get.return_value = "FID"
+
+		def get_value(dt, nom, champs=None, as_dict=False):
+			return {"User": type_compte, "File": fiche, "Item": image}.get(dt)
+		f.db.get_value.side_effect = get_value
+		with mock.patch.object(S, "frappe", f), mock.patch.object(C, "images_de_l_article", return_value=list(restantes)):
+			S.retirer_piece_jointe()
+		return f
+
+	def test_le_x_retire_la_piece_jointe_d_un_article(self):
+		fiche = mock.Mock(attached_to_doctype="Item", attached_to_name="FRP-1465", file_url="/files/b.jpg", is_folder=0)
+		f = self._retirer(fiche)
+		f.delete_doc.assert_called_once_with("File", "FID", ignore_permissions=True)
+		f.db.set_value.assert_not_called()                       # ce n'était pas l'image principale
+
+	def test_ailleurs_que_sur_un_article_frappe_decide(self):
+		fiche = mock.Mock(attached_to_doctype="Sales Invoice", attached_to_name="ACC-1", file_url="/private/files/f.pdf", is_folder=0)
+		self._retirer(fiche).delete_doc.assert_called_once_with("File", "FID")
+		fiche = mock.Mock(attached_to_doctype="Item", attached_to_name="FRP-1465", file_url="/files/b.jpg", is_folder=0)
+		self._retirer(fiche, type_compte="Website User").delete_doc.assert_called_once_with("File", "FID")
+
+	def test_le_x_d_un_partenaire_reste_aux_droits_de_frappe(self):
+		fiche = mock.Mock(attached_to_doctype="Item", attached_to_name="FRP-1465", file_url="/files/b.jpg", is_folder=0)
+		self._retirer(fiche, roles=("Employee", "Partenaire")).delete_doc.assert_called_once_with("File", "FID")
+
+	def test_l_image_principale_retiree_passe_a_la_suivante(self):
+		fiche = mock.Mock(attached_to_doctype="Item", attached_to_name="FRP-1465", file_url="/files/a.jpg", is_folder=0)
+		f = self._retirer(fiche, restantes=[{"name": "F9", "file_url": "/files/c.jpg"}])
+		f.db.set_value.assert_any_call("Item", "FRP-1465", "image", "/files/c.jpg")
+		f.db.set_value.assert_any_call("File", "F9", "attached_to_field", "image", update_modified=False)
+		f = self._retirer(fiche)                                  # plus aucune image : le champ est vidé
+		f.db.set_value.assert_called_once_with("Item", "FRP-1465", "image", "")
+
+	def test_une_fiche_en_double_garde_l_image_principale(self):
+		fiche = mock.Mock(attached_to_doctype="Item", attached_to_name="FRP-1465", file_url="/files/a.jpg", is_folder=0)
+		f = self._retirer(fiche, restantes=[{"name": "F2", "file_url": "/files/a.jpg"}])
+		f.db.set_value.assert_not_called()
+
+	def test_le_x_de_frappe_est_bien_remplace(self):
+		from woocommerce_fusion import hooks
+		self.assertEqual(hooks.override_whitelisted_methods["frappe.desk.form.utils.remove_attach"],
+		                 "woocommerce_fusion.tasks.suivi_synchro.retirer_piece_jointe")
+
+
 if __name__ == "__main__":
 	unittest.main()
