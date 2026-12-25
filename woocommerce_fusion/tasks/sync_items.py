@@ -32,7 +32,7 @@ from woocommerce_fusion.tasks import photos_site
 from woocommerce_fusion.tasks import suivi_synchro as suivi
 from woocommerce_fusion.integrations.content_enrichment import generate_website_contenant, classify_item_group, retouch_item_images, classify_item_collections, treat_left_item_images
 from woocommerce_fusion.integrations.item_images_treatment import dedupe_item_images, _is_image_url as _is_image_url_shared
-from woocommerce_fusion.integrations.content_enrichment import champs_de_rangement, ranger
+from woocommerce_fusion.integrations.content_enrichment import champs_de_rangement, principale_en_tete, ranger
 
 from typing import List
 import posixpath
@@ -327,25 +327,8 @@ def _upload_item_images_to_wp_and_attach(wc_api, item, wc_product: dict, *, stri
         if not item_image:
             return rows
 
-        # 1) Prefer file explicitly attached to field "image"
-        for i, r in enumerate(rows):
-            if r.get("attached_to_field") == "image":
-                if i == 0:
-                    return rows
-                return [rows[i]] + rows[:i] + rows[i + 1 :]
-
-        # 2) Else match by URL equality
-        idx = None
-        for i, r in enumerate(rows):
-            if _norm_url(r.get("file_url")) == item_image:
-                idx = i
-                break
-
-        if idx is None or idx == 0:
-            return rows
-
-        # Move only that one to the front, preserve the rest order
-        return [rows[idx]] + rows[:idx] + rows[idx + 1 :]
+        # L'image principale de l'article en tête (son champ « Image » fait foi), les autres dans leur ordre.
+        return principale_en_tete(item_image, rows)
 
     file_rows = _get_files(item.name)
     if not file_rows and getattr(item, "item_code", None) and item.item_code != item.name:

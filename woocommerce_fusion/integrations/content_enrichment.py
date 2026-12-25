@@ -3259,21 +3259,36 @@ def ranger(rows: list) -> list:
     return sorted(rows, key=lambda r: (int(r.get(CHAMP_ORDRE) or 0) or 10 ** 6, str(r.get("creation") or "")))
 
 
+def _adresse_nue(u) -> str:
+    """L'adresse d'un fichier sans domaine ni paramètre : « /files/x.jpg »."""
+    u = str(u or "").strip()
+    return ((urlparse(u).path if "://" in u else u.split("?")[0]) or "").strip()
+
+
+def principale_en_tete(image_de_l_article, rows: list) -> list:
+    """L'image principale de l'ARTICLE en tête, les autres dans leur ordre. Pure.
+
+    C'est le champ « Image » de l'article qui dit laquelle est la principale. Jusqu'au 25/12/2026 on prenait d'abord
+    « le premier fichier déposé par le champ Image », par date : quand la photo est remplacée, l'ancienne garde cette
+    marque et, plus vieille, passait devant — FRP-835 : l'ancienne photo commune des réservoirs en tête sur le site,
+    la nouvelle image de l'article en second. La marque du champ ne sert plus que de repli, quand aucun fichier ne
+    porte l'adresse de l'image de l'article (image retirée, adresse changée)."""
+    image = _adresse_nue(image_de_l_article)
+    choix = None
+    if image:
+        choix = next((i for i, r in enumerate(rows) if _adresse_nue(r.get("file_url")) == image), None)
+    if choix is None:
+        choix = next((i for i, r in enumerate(rows) if r.get("attached_to_field") == "image"), None)
+    if not choix:
+        return rows
+    return [rows[choix]] + rows[:choix] + rows[choix + 1:]
+
+
 def _make_main_first(it, rows):
     ranges = ranger(rows)
     if ranges is not None:
         return ranges
-    # 1) prefer attached_to_field="image"
-    for i, r in enumerate(rows):
-        if r.get("attached_to_field") == "image":
-            return [rows[i]] + [x for j, x in enumerate(rows) if j != i]
-    # 2) else match file_url to it.image
-    img = (it.image or "").split("?")[0]
-    if img:
-        for i, r in enumerate(rows):
-            if (r.get("file_url") or "").split("?")[0] == img:
-                return [rows[i]] + [x for j, x in enumerate(rows) if j != i]
-    return rows
+    return principale_en_tete(getattr(it, "image", None), rows)
 def _principal_keyword(it) -> str:
     txt = it.custom_seo_keywords
     parts = txt.split(",") if txt else []

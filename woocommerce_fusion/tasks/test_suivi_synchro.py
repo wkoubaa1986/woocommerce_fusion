@@ -490,6 +490,26 @@ class TestRangementDesImages(unittest.TestCase):
 		sans = [{"name": "y", "file_url": "/files/y.jpg"}, {"name": "x", "file_url": "/files/x.jpg", "attached_to_field": "image"}]
 		self.assertEqual([r["name"] for r in C._make_main_first(it, sans)], ["x", "y"])
 
+	def test_la_photo_remplacee_ne_repasse_pas_devant_l_image_de_l_article(self):
+		# FRP-835, 25/12/2026 : l'ancienne photo et la nouvelle ont toutes deux été déposées par le champ « Image » ;
+		# la plus vieille passait en tête sur le site alors que l'article désigne la nouvelle.
+		rows = [{"name": "ancienne", "file_url": "/files/FRP-1035-P.jpg", "attached_to_field": "image", "creation": "2026-03-21"},
+				{"name": "autre", "file_url": "/files/vue.jpg", "creation": "2026-06-01"},
+				{"name": "nouvelle", "file_url": "/files/FRP-835_2ce249f.jpg", "attached_to_field": "image", "creation": "2026-12-25"}]
+		noms = lambda image: [r["name"] for r in C.principale_en_tete(image, rows)]
+		self.assertEqual(noms("/files/FRP-835_2ce249f.jpg"), ["nouvelle", "ancienne", "autre"])
+		self.assertEqual(noms("https://exemple.test/files/FRP-835_2ce249f.jpg?v=3"), ["nouvelle", "ancienne", "autre"])
+		# repli : l'image de l'article ne correspond à aucun fichier → la marque du champ, comme avant
+		self.assertEqual(noms("/files/disparue.jpg"), ["ancienne", "autre", "nouvelle"])
+		self.assertEqual(noms(None), ["ancienne", "autre", "nouvelle"])
+		self.assertEqual(C.principale_en_tete("/files/x.jpg", []), [])
+		self.assertEqual([r["name"] for r in C._make_main_first(mock.Mock(image="/files/FRP-835_2ce249f.jpg"), rows)],
+						 ["nouvelle", "ancienne", "autre"])
+		# la synchronisation passe par la même règle
+		import inspect
+		from woocommerce_fusion.tasks import sync_items
+		self.assertIn("return principale_en_tete(item_image, rows)", inspect.getsource(sync_items))
+
 	def test_la_synchronisation_suit_l_ordre_et_ecarte_les_images_hors_site(self):
 		import inspect
 		from woocommerce_fusion.tasks import photos_site, sync_items
